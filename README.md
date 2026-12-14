@@ -14,7 +14,10 @@ Every push to `main` builds a new APK with GitHub Actions and publishes it as a 
 
 ## Using it
 
-Open a photo or video (or share one to TrueSharp from the gallery or a dashcam app), pinch to zoom, drag a box around the plate or face, set the number of characters, and tap **Sharpen**. Results save to `Pictures/TrueSharp`.
+Open a photo or video (or share one to TrueSharp from the gallery or a dashcam app), pinch to zoom, drag a box around the plate or face, set the plate format (for example 1AB 2CD) or the number of characters, and tap **Sharpen**. Results save to `Pictures/TrueSharp`.
+
+- **Video:** pick the clearest frame; TrueSharp lines up the plate or face in up to 25 nearby frames to a fraction of a pixel, drops frames that don't match, and merges the rest (on a 2× finer grid when the sub-pixel offsets allow) before sharpening.
+- **Plates:** only the characters on the plate are read (the area with dense character strokes), whatever is around it; dark-on-light or light-on-dark is judged from the plate margin. The reading is shown over the image, colour-coded by confidence, and included in saved images.
 
 ## Layout
 
