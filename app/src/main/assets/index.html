@@ -197,10 +197,11 @@ details p,details li{max-width:72ch}
   <div class="wrap">
     <div class="verdict" id="verdict"></div>
     <div class="cmp">
-      <figure><figcaption>Your image</figcaption><div class="stack"><img id="imB" alt="Original selected area"></div></figure>
+      <figure><figcaption>Your image</figcaption><div class="stack"><img id="imB" alt="Original selected area"><canvas id="ovlB"></canvas></div></figure>
       <figure><figcaption id="capA">Sharpened</figcaption><div class="stack"><img id="imA" alt="Sharpened area"><canvas id="ovl"></canvas></div></figure>
     </div>
     <div class="acts">
+      <button class="chip" id="tLbl" aria-pressed="true">Show reading on image</button>
       <button class="chip" id="tRel" aria-pressed="false">Show unreliable areas</button>
       <button class="chip" id="tBox" aria-pressed="true">Show character boxes</button>
       <button class="chip" id="saveBtn">Save sharpened image</button>
@@ -1366,6 +1367,16 @@ function draw() {
     cx.fillStyle = 'rgba(0,24,20,.58)';
     cx.beginPath(); cx.rect(0, 0, r.width, r.height); cx.rect(x, y, w, h); cx.fill('evenodd');
     cx.strokeStyle = '#e6f5c8'; cx.lineWidth = 2; cx.strokeRect(x, y, w, h);
+    const rd = S.reading;
+    if (rd && rd.sel === S.sel && $('tLbl').getAttribute('aria-pressed') === 'true') {
+      const t = rd.str + '  ' + Math.round(rd.p * 100) + '%';
+      cx.font = '800 16px ui-monospace,"SF Mono",Menlo,Consolas,monospace'; cx.textBaseline = 'middle'; cx.textAlign = 'left';
+      const tw = cx.measureText(t).width + 16, th = 28, tx = Math.max(4, Math.min(x, r.width - tw - 4));
+      const ty = y - th - 6 >= 4 ? y - th - 6 : y + h + 6;
+      cx.fillStyle = confColor(rd.p); cx.globalAlpha = 0.95;
+      if (cx.roundRect) { cx.beginPath(); cx.roundRect(tx, ty, tw, th, 8); cx.fill(); } else cx.fillRect(tx, ty, tw, th);
+      cx.globalAlpha = 1; cx.fillStyle = '#fff'; cx.fillText(t, tx + 8, ty + th / 2 + 1);
+    }
   }
 }
 function toImg(px, py) { return { x: (px - S.ox) / S.sc, y: (py - S.oy) / S.sc }; }
@@ -1619,8 +1630,9 @@ function render(r, crop, sel) {
   ca.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.rgba), r.W, r.H), 0, 0);
   $('imA').src = ca.toDataURL('image/png'); S.afterCanvas = ca;
   $('capA').textContent = 'Sharpened, enlarged ' + r.S + '×' + (r.mosaic ? ' (one ' + Math.round(r.cell) + ' px block = ' + r.S + ' px)' : '');
-  const ov = $('ovl'); ov.width = r.W; ov.height = r.H;
-  $('tBox').hidden = !(r.text && r.text.chars);
+  const ov = $('ovl'); ov.width = r.W; ov.height = r.H; $('ovlB').width = r.W; $('ovlB').height = r.H;
+  $('tBox').hidden = !(r.text && r.text.chars); $('tLbl').hidden = !(r.text && r.text.chars);
+  S.reading = r.text && r.text.chars ? { sel: S.sel, str: r.text.chars.map(c => c.top[0].ch).join(''), p: r.text.chars.reduce((m, c) => m * Math.min(c.top[0].p, r.text.sim.acc), 1) } : null;
   drawOverlay();
   $('verdict').innerHTML = verdictHTML(r, sel);
   $('mets').innerHTML = metricsHTML(r, sel);
@@ -1640,21 +1652,50 @@ function drawOverlay() {
     }
     g.putImageData(id, 0, 0);
   }
+  const ob = $('ovlB'), gb = ob.getContext('2d'); gb.clearRect(0, 0, ob.width, ob.height);
   if (r.text && r.text.chars && $('tBox').getAttribute('aria-pressed') === 'true') {
     g.lineWidth = Math.max(1, r.W / 300);
     r.text.chars.forEach(c => {
-      const p = c.top[0].p;
+      const p = Math.min(c.top[0].p, r.text.sim.acc);
       g.strokeStyle = p >= 0.9 ? '#2fd38f' : p >= 0.6 ? '#f2b705' : '#ff6f59';
       g.strokeRect(c.box.x0 + 0.5, c.box.y0 + 0.5, c.box.x1 - c.box.x0, c.box.y1 - c.box.y0);
     });
   }
+  if (readingOn()) { drawLabels(g, r.text.chars, r.W, r.H, r.text.sim.acc); drawLabels(gb, r.text.chars, r.W, r.H, r.text.sim.acc); }
+  draw();
 }
+// the reading, superimposed: a tag with each character's best reading next to it (above, below, or over it)
+function confColor(p) { return p >= 0.9 ? '#0a8f5b' : p >= 0.6 ? '#c98a00' : '#e5533d'; }
+function drawLabels(g, chars, W, H, acc) {
+  const hs = chars.map(c => c.box.y1 - c.box.y0 + 1).sort((a, b) => a - b), bh = hs[hs.length >> 1];
+  const fs = Math.max(10, Math.round(bh * 0.5)), pad = Math.max(2, Math.round(fs * 0.18)), th = fs + 2 * pad;
+  const top = Math.min(...chars.map(c => c.box.y0)), bot = Math.max(...chars.map(c => c.box.y1));
+  const place = top - th - 2 >= 0 ? 'above' : bot + th + 2 <= H ? 'below' : 'over';
+  g.font = '800 ' + fs + 'px ui-monospace,"SF Mono",Menlo,Consolas,monospace';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  chars.forEach(c => {
+    const p = Math.min(c.top[0].p, acc), t = c.top[0].ch + (p < 0.6 ? '?' : '');
+    const cx = (c.box.x0 + c.box.x1 + 1) / 2, w = Math.max(g.measureText(t).width + 2 * pad, (c.box.x1 - c.box.x0 + 1) * 0.8);
+    const y = place === 'above' ? top - th - 2 : place === 'below' ? bot + 2 : (c.box.y0 + c.box.y1 + 1) / 2 - th / 2;
+    g.globalAlpha = place === 'over' ? 0.72 : 0.92;
+    g.fillStyle = confColor(p);
+    if (g.roundRect) { g.beginPath(); g.roundRect(cx - w / 2, y, w, th, Math.min(6, th / 4)); g.fill(); } else g.fillRect(cx - w / 2, y, w, th);
+    g.globalAlpha = 1; g.fillStyle = '#fff'; g.fillText(t, cx, y + th / 2 + 1);
+  });
+}
+function readingOn() { const r = S.last && S.last.r; return !!(r && r.text && r.text.chars && $('tLbl').getAttribute('aria-pressed') === 'true'); }
 function toggle(id) { const b = $(id); b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')); drawOverlay(); }
-$('tRel').onclick = () => toggle('tRel'); $('tBox').onclick = () => toggle('tBox');
+$('tRel').onclick = () => toggle('tRel'); $('tBox').onclick = () => toggle('tBox'); $('tLbl').onclick = () => toggle('tLbl');
 // Android app: native save to Pictures/TrueSharp, share sheet, and images/videos shared into the app
 const AB = window.TrueSharpAndroid || null;
 const fname = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return 'TrueSharp-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.png'; };
-const pngB64 = () => S.afterCanvas.toDataURL('image/png').split(',')[1];
+function outCanvas() {
+  if (!readingOn()) return S.afterCanvas;
+  const r = S.last.r, c = document.createElement('canvas'); c.width = r.W; c.height = r.H;
+  const g = c.getContext('2d'); g.drawImage(S.afterCanvas, 0, 0); drawLabels(g, r.text.chars, r.W, r.H, r.text.sim.acc);
+  return c;
+}
+const pngB64 = () => outCanvas().toDataURL('image/png').split(',')[1];
 if (AB) {
   $('saveBtn').textContent = 'Save to Pictures';
   try { if (AB.canShare()) $('shareBtn').hidden = false; } catch (e) {}
@@ -1675,7 +1716,7 @@ $('saveBtn').onclick = async () => {
   if (AB) { if (S.afterCanvas) { note.textContent = AB.saveImage(pngB64(), fname()); note.hidden = false; } return; }
   if (dl && S.afterCanvas) {
     try {
-      const blob = await new Promise(res => S.afterCanvas.toBlob(res, 'image/png'));
+      const blob = await new Promise(res => outCanvas().toBlob(res, 'image/png'));
       await dl.save({ filename: 'sharpened.png', data: blob });
       return;
     } catch (e) {
@@ -1685,7 +1726,7 @@ $('saveBtn').onclick = async () => {
       note.hidden = false; return;
     }
   }
-  const a = document.createElement('a'); a.href = $('imA').src; a.download = 'sharpened.png';
+  const a = document.createElement('a'); a.href = outCanvas().toDataURL('image/png'); a.download = 'sharpened.png';
   document.body.appendChild(a); try { a.click(); } catch (e) {} a.remove(); note.hidden = false;
 };
 
