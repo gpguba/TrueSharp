@@ -695,32 +695,32 @@ function kneeMin(vals, rs, thr) {
   var a = rs[best - 1], b = rs[best], c = rs[best + 1], den = a - 2 * b + c, off = den > 1e-12 ? clamp(0.5 * (a - c) / den, -0.5, 0.5) : 0;
   return vals[best] + off * (vals[best + 1] - vals[best]);
 }
-function sweepBlur(cg0, noise, edge, onP) {
-  var cg = cropForSweep(cg0, 6000), it = 90, vals = [];
+function sweepBlur(cg0, noise, edge, onP, fast) {
+  var cg = cropForSweep(cg0, fast ? 3500 : 6000), it = fast ? 60 : 90, vals = [], ss = fast ? 2 : 1;
   for (var v = 0; v < cg.y.length; v++) if (cg.mask[v]) vals.push(cg.y[v]);
   var C = Math.max(0.05, pct(vals, 0.97) - pct(vals, 0.03)), lam = 0.006 * C;
   var r0 = sweepResidual(cg, { type: 'gauss', sigma: 0 }, lam, it);
   var thr = Math.max(5.5 * r0, r0 + 1.5 / 255);
   var sig = [], rg = [], k;
-  for (k = 0; k <= 16; k++) {
+  for (k = 0; k <= 16; k += ss) {
     var s = k * 0.25; sig.push(s);
     rg.push(k === 0 ? r0 : sweepResidual(cg, { type: 'gauss', sigma: s }, lam, it));
     if (onP) onP(k / 40);
-    if (rg[k] > 2.2 * thr) break;
+    if (rg[rg.length - 1] > 2.2 * thr) break;
   }
   var sg = kneeMin(sig, rg, thr);
   var out = { type: 'gauss', sigma: sg, L: 0, theta: 0, r0: r0, thr: thr, curve: { sigma: sig, r: rg } };
   if (cg0.mosaic) return out;
   // motion family along the edge-derived direction (and +-15 deg)
   var th0 = edge && edge.type === 'motion' ? edge.theta : 0, thetas = [th0, th0 + 15, th0 - 15];
-  if (!(edge && edge.type === 'motion')) thetas = [0, 90, 20, 160];
+  if (!(edge && edge.type === 'motion')) thetas = fast ? [0, 90] : [0, 90, 20, 160];
   var bestM = null;
   for (var a = 0; a < thetas.length; a++) {
     var th = (thetas[a] + 180) % 180, Ls = [], rm = [];
-    for (k = 0; k <= 20; k++) {
+    for (k = 0; k <= 20; k += ss) {
       var L = k; Ls.push(L);
       rm.push(k === 0 ? r0 : sweepResidual(cg, { type: 'motion', sigma: 0.3, L: L, theta: th }, lam, it));
-      if (rm[k] > 2.2 * thr) break;
+      if (rm[rm.length - 1] > 2.2 * thr) break;
     }
     var Lk = kneeMin(Ls, rm, thr);
     if (!bestM || Lk > bestM.L) bestM = { L: Lk, theta: th, curve: { L: Ls, r: rm } };
@@ -1097,11 +1097,11 @@ function renderSS(g, out, PW, PH, cx, cy, Hc, ws, rot, gam) {
 function gpx(g, x, y) { return x < 0 || y < 0 || x >= g.gw || y >= g.gh ? 0 : g.cov[y * g.gw + x]; }
 
 var PH_STEPS = [-2 / 3, -1 / 3, 0, 1 / 3, 2 / 3];
-function buildBank(glyphs, variants, chars, Hc, K) {
+function buildBank(glyphs, variants, chars, Hc, K, lite) {
   var maxAsp = 0;
   glyphs.forEach(function (g) { maxAsp = Math.max(maxAsp, g.gw / g.gh); });
   var r = K.ident ? 0 : K.r;
-  var SC = [0.82, 0.91, 1.0, 1.1, 1.21], Hmx = Hc * SC[SC.length - 1];
+  var SC = lite ? [0.91, 1.0, 1.1] : [0.82, 0.91, 1.0, 1.1, 1.21], Hmx = Hc * 1.21;
   var hx = Math.ceil(0.5 * Hmx * Math.min(maxAsp, 1.1) + r + 1.5), hy = Math.ceil(0.5 * Hmx + r + 1.5);
   var PW = 2 * hx + 1, PH = 2 * hy + 1, np = PW * PH;
   var list = [], tmp = new Float32Array(np), tmp2 = new Float32Array(np);
@@ -1109,6 +1109,7 @@ function buildBank(glyphs, variants, chars, Hc, K) {
   for (var c = 0; c < chars.length; c++) for (var vi = 0; vi < variants.length; vi++) {
     var g = byKey[chars[c] + '|' + variants[vi].f]; if (!g) continue;
     for (var sc = 0; sc < SC.length; sc++) for (var a = 0; a < 5; a++) for (var b = 0; b < 5; b++) {
+      if (lite && (a % 2 || b % 2)) continue;
       renderArea(g, tmp, PW, PH, hx + 0.5 + PH_STEPS[a], hy + 0.5 + PH_STEPS[b], Hc * SC[sc], variants[vi].ws);
       conv(tmp, tmp2, PW, PH, K);
       list.push({ c: c, v: vi, a: a, b: b, t: Float32Array.from(tmp2), tw: Hc * SC[sc] * g.gw / g.gh * variants[vi].ws });
@@ -1262,7 +1263,7 @@ function analyze(img, opts, post) {
     blur = { type: edge.type, sigma: edge.sigma, L: edge.L, theta: edge.theta, method: 'edges' };
   } else {
     // thin strokes (text) crowd the edges: find the blur by the discrepancy sweep instead
-    blur = sweepBlur(cg, noise, edge, post ? function (f) { post({ type: 'progress', stage: 'Measuring the blur', f: f }); } : null);
+    blur = sweepBlur(cg, noise, edge, post ? function (f) { post({ type: 'progress', stage: 'Measuring the blur', f: f }); } : null, opts.fast);
     blur.method = 'sweep';
   }
   blur.edge = edge;
@@ -1301,6 +1302,14 @@ function run(img, opts, post) {
   var fw = forward(x, pg.cw, pg.ch, S, K), se = 0, mx = 0, nn = 0;
   for (var i = 0; i < fw.length; i++) if (pg.mask[i]) { var d = fw[i] - pg.y[i]; se += d * d; mx = Math.max(mx, Math.abs(d)); nn++; }
   var rms = Math.sqrt(se / Math.max(nn, 1));
+  var earlyText = null;
+  if (opts.subject === 'text' && opts.glyphs && opts.glyphs.length && !opts.noRefine) {
+    var ox0 = m * S, oy0 = m * S, Wq = cg.cw * S, Hq = cg.ch * S, Yq = new Float32Array(Wq * Hq), Wx = pg.cw * S;
+    for (var yq = 0; yq < Hq; yq++) for (var xq = 0; xq < Wq; xq++) Yq[yq * Wq + xq] = x[(yq + oy0) * Wx + xq + ox0];
+    post({ type: 'progress', stage: 'Reading characters', f: 0.5 });
+    earlyText = readText(Yq, Wq, Hq, S, cg, pg, m, psf, K, Math.max(sigN, rms), opts, post);
+    if (earlyText && earlyText.psfScale) return { type: 'result', refine: earlyText.psfScale };
+  }
   // stability: re-run with perturbed blur estimates and fresh noise
   var runs = [], rr = rng(99), nRuns = opts.quick ? 2 : 3;
   for (var k = 0; k < nRuns; k++) {
@@ -1333,7 +1342,8 @@ function run(img, opts, post) {
     limit: lim, iters: iters, ms: 0
   };
   // ---- text reading ----
-  if (opts.subject === 'text' && opts.glyphs && opts.glyphs.length) {
+  if (earlyText) res.text = earlyText;
+  else if (opts.subject === 'text' && opts.glyphs && opts.glyphs.length) {
     post({ type: 'progress', stage: 'Reading characters', f: 0.74 });
     // effective noise = what the model cannot explain (sensor noise + compression damage), never less than the measured noise
     res.text = readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, Math.max(sigN, rms), opts, post);
@@ -1499,7 +1509,7 @@ function stackFrames(frames, st, post) {
 function processAll(img, o, post) {
   var t0 = Date.now(), info = {};
   if (o.auto) {
-    var a = analyze(img, { mode: 'auto' }, post);
+    var a = analyze(img, { mode: 'auto', fast: o.subject === 'text' }, post);   // for text the characters refine the blur afterwards
     info = { auto: true, mosaic: a.mosaic, grid: a.grid, cell: a.cell, noise: a.noise, type: a.mosaic ? 'pixel' : a.blur.type, sigma: a.blur.sigma, L: a.blur.L, theta: a.blur.theta, edges: a.blur.edge ? a.blur.edge.edges : 0 };
   } else {
     var ycc = toYCC(img.data, img.w, img.h), m = o.manual, grid = null;
@@ -1508,8 +1518,17 @@ function processAll(img, o, post) {
     var nz = cg.mosaic ? Math.max(0.0015, 1.3 * cg.jitter / Math.sqrt(cg.npix)) : estNoise(cg.y, cg.cw, cg.ch);
     info = { auto: false, mosaic: !!grid, grid: grid, cell: cg.cell, noise: nz, type: m.type, sigma: m.type === 'motion' ? Math.min(m.sigma, 1) : m.type === 'pixel' ? m.sigma || 0 : m.sigma, L: m.type === 'motion' ? m.L : 0, theta: m.theta };
   }
-  var res = run(img, { mode: info.mosaic ? 'pixel' : 'blur', grid: info.grid, block: info.grid ? info.grid.px : 0, sigma: info.sigma, L: info.L, theta: info.theta, noise: info.noise,
-    strength: o.strength, scale: o.scale, subject: o.subject, charset: o.charset, count: o.count, polarity: o.polarity, pattern: o.pattern, plateBox: o.plateBox, glyphs: o.glyphs, variants: o.variants, gray: o.gray }, post);
+  var ro = { mode: info.mosaic ? 'pixel' : 'blur', grid: info.grid, block: info.grid ? info.grid.px : 0, sigma: info.sigma, L: info.L, theta: info.theta, noise: info.noise,
+    strength: o.strength, scale: o.scale, subject: o.subject, charset: o.charset, count: o.count, polarity: o.polarity, pattern: o.pattern, plateBox: o.plateBox, glyphs: o.glyphs, variants: o.variants, gray: o.gray, noRefine: !o.auto };
+  var res = run(img, ro, post);
+  if (res.refine) {
+    // the characters say the blur is smaller/larger than measured: sharpen and read again with that blur
+    var f = res.refine;
+    info.measured = { sigma: info.sigma, L: info.L };
+    info.sigma = Math.max(0.25, info.sigma * f); info.L = info.L * f; info.refined = f;
+    post({ type: 'progress', stage: 'Re-sharpening with the blur the characters indicate', f: 0.5 });
+    res = run(img, Object.assign({}, ro, { sigma: info.sigma, L: info.L, noRefine: true }), post);
+  }
   res.info = info; res.ms = Date.now() - t0;
   return res;
 }
@@ -1528,7 +1547,7 @@ function segmentWithin(Yo, Wo, Ho, rc, opt) {
 }
 // Number plates put characters on an even pitch (one slot per character, narrow or wide), with at most one
 // wider gap at the separator. Fit that grid to the column ink profile: all ink covered, clean gaps between slots.
-function fitGrid(col, xa, xb, N, Hm, sepAt) {
+function fitGrid(col, xa, xb, N, Hm, sepAt, plate) {
   var n = xb - xa + 1; if (n < 4 || N < 1) return null;
   var P = new Float64Array(n + 1);
   for (var i = 0; i < n; i++) { var c = 0, k = 0; for (var d = -1; d <= 1; d++) if (i + d >= 0 && i + d < n) { c += col[xa + i + d]; k++; } P[i + 1] = P[i] + c / k; }
@@ -1549,7 +1568,17 @@ function fitGrid(col, xa, xb, N, Hm, sepAt) {
           var inIn = 0, lastC = c0 + span;
           for (var j = 0; j < N; j++) { var cj = c0 + j * p + (kq >= 0 && j > kq ? ex : 0); inIn += S(cj - w / 2, cj + w / 2); }
           var inSpan = S(c0 - w / 2, lastC + w / 2), gaps = inSpan - inIn, outside = total - inSpan;
-          var sc = inIn - 1.5 * gaps - 2 * outside;
+          var sc = inIn - 1.5 * gaps - 2 * outside, A = total / N;
+          if (plate) {
+            // characters sit centred on the plate, filling most of its width
+            var ml = (c0 - w / 2) - xa, mr = xb - (lastC + w / 2);
+            sc -= 0.6 * A * Math.abs(ml - mr) / p;
+          }
+          if (sepAt === null || sepAt === undefined) {
+            // the usual layout has one blank space in the middle (1AB 2CD, ABC 123)
+            var mid = Math.floor(N / 2) - 1;
+            sc += kq === mid ? 0.3 * A : kq >= 0 ? -0.1 * A : 0;
+          }
           if (!best || sc > best.sc) best = { sc: sc, p: p, c0: c0, k: kq, e: ex };
         }
       }
@@ -1656,11 +1685,13 @@ function readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, sigN, opts, post) {
     });
   }
   // plate-style even spacing: fit a grid and keep it if the characters explain it at least as well
-  var xr = seg.region ? [seg.region.x0, seg.region.x1] : [0, Wo - 1], gridUsed = null;
+  var xr = seg.region ? [seg.region.x0, seg.region.x1] : [0, Wo - 1], gridUsed = null, onPlate = !!(pb && !cg.mosaic);
+  if (onPlate) { var pw = pb.x1 - pb.x0; xr = [Math.max(0, Math.round((pb.x0 + 0.04 * pw) * S)), Math.min(Wo - 1, Math.round((pb.x1 - 0.04 * pw) * S))]; }
   var nBase = want > 0 ? want : chosen.length, nTry = want > 0 ? [want] : [nBase - 1, nBase, nBase + 1].filter(function (q) { return q >= 2 && q <= 10; });
+  if (want === 0 && onPlate && nTry.indexOf(6) < 0) nTry.push(6);
   var bestG = null;
   nTry.forEach(function (N) {
-    var gfit = fitGrid(seg.col, xr[0], xr[1], N, seg.Hm, want > 0 ? sepAt : null);
+    var gfit = fitGrid(seg.col, xr[0], xr[1], N, seg.Hm, want > 0 ? sepAt : null, onPlate);
     if (!gfit) return;
     var bx = gridBoxes(gfit, seg.band), lls = bx.map(function (b) { return classify(b, 0); }), mf = 0;
     lls.forEach(function (l) { mf += Math.max(0, l.fit); }); mf /= bx.length;
@@ -1675,8 +1706,23 @@ function readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, sigN, opts, post) {
     }
   }
   if (!chosen.length) return { error: 'Found shapes in the selected area, but none look like letters or numbers. Try a tighter selection around the characters.' };
+  // refine the blur from the characters themselves: the blur at which letter shapes explain the slots best
+  if (!opts.noRefine && !cg.mosaic) {
+    var facs = [0.35, 0.5, 0.65, 0.8, 1.0, 1.25, 1.55], fbest = 1, mbest = -1, fl = [];
+    facs.forEach(function (f) {
+      var ps = { type: psfc.type, sigma: Math.max(0.25, psfc.sigma * f), L: psfc.L * f, theta: psfc.theta };
+      var bk = buildBank(opts.glyphs, opts.variants, chars, HcA, makeKernel(ps), true), mf = 0;
+      chosen.forEach(function (c) {
+        var bx = c.box, cx = ((bx.x0 + bx.x1 + 1) / (2 * S) + m) / g, cy = ((bx.y0 + bx.y1 + 1) / (2 * S) + m) / g;
+        mf += Math.max(0, classifyAt(y, cw, ch, mask, cx, cy, (bx.x1 - bx.x0 + 1) / S / g, bk, pol, s2, a0, gap, smax, vMargin(ps)).fit);
+      });
+      mf /= chosen.length; fl.push(mf);
+      if (mf > mbest) { mbest = mf; fbest = f; }
+    });
+    if (Math.abs(fbest - 1) > 0.15 && mbest > fl[facs.indexOf(1)] + 0.03) return { psfScale: fbest, fits: fl };
+  }
   var sim = simulate({ bank: bank, glyphs: opts.glyphs, psf: psfc, sigN: sN, a0: a0, bg: bg, pol: pol, s2: s2, gap: gap,
-    trials: opts.trials || (chars.length > 10 ? 180 : 100), seed: 7,
+    trials: opts.trials || (chars.length > 10 ? 120 : 80), seed: 7,
     onProgress: function (i3, n3) { post({ type: 'progress', stage: 'Testing reading accuracy', f: 0.82 + 0.16 * i3 / n3 }); } });
   var usePat = pat.length > 0 && pat.length === chosen.length;
   var out = chosen.map(function (c, i) {
@@ -2173,7 +2219,7 @@ function render(r, crop, sel) {
   S.last = { r, crop, sel };
   const info = r.info, cellx = r.coarseOrigin.cx, celly = r.coarseOrigin.cy;
   if (!S.manual) {
-    $('blurDet').innerHTML = 'Measured: <b>' + esc(describe(Object.assign({}, info, { cell: r.cell }))) + '</b>' + (info.type === 'motion' && info.sigma > 0.4 ? ', plus ' + info.sigma.toFixed(2) + ' px softness' : '') + '. Noise and compression about ' + (r.noise * 255).toFixed(1) + ' grey levels.';
+    $('blurDet').innerHTML = 'Measured: <b>' + esc(describe(Object.assign({}, info, { cell: r.cell }))) + '</b>' + (info.refined ? ' (refined from the character shapes)' : '') + (info.type === 'motion' && info.sigma > 0.4 ? ', plus ' + info.sigma.toFixed(2) + ' px softness' : '') + '. Noise and compression about ' + (r.noise * 255).toFixed(1) + ' grey levels.';
     if (info.mosaic) { $('iB').value = Math.round(r.cell); S.btype = 'pixel'; }
     else if (info.type === 'motion') { $('iL').value = info.L.toFixed(1); $('iT').value = Math.round(info.theta); $('iS').value = Math.min(1, info.sigma).toFixed(2); S.btype = 'motion'; }
     else { $('iS').value = info.sigma.toFixed(2); S.btype = 'focus'; }
