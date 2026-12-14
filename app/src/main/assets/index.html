@@ -1,0 +1,1756 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TrueSharp</title>
+<meta name="claude:search" content="An offline image sharpening tool that removes motion blur, focus blur and pixelation from number plates, text and faces using physics-based deconvolution rather than AI guessing. You open a photo or dashcam video frame, drag over the area to sharpen, and get a sharpened image with a report on how reliable it is, including per-character probabilities for plates and a face detail rating. Dark green workspace with a white report below. Also known as a deblur app, licence plate enhancer or forensic image enhancer.">
+<style>
+:root{color-scheme:light dark;--g:#00463c;--g2:#0a5c4f;--g3:#03362f;--lime:#e6f5c8;--coral:#ff6f59;--bg:light-dark(#ffffff,#0d1412);--ink:light-dark(#0f1f1b,#e6eeeb);--mut:light-dark(#566661,#9db0a9);--line:light-dark(#dde5e2,#26352f);--card:light-dark(#f3f7f5,#15201d);--ok:light-dark(#0a7a52,#5fd3a0)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;overflow-x:clip}
+button,select,input{font:inherit;color:inherit}
+.wrap{max-width:1240px;margin:0 auto;padding:0 16px}
+h1,h2,h3{line-height:1.08;margin:0}
+[hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.top{background:var(--g);color:#fff;padding:18px 0 22px}
+.brand{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 14px;margin-bottom:14px}
+.brand h1{font-size:clamp(30px,6vw,44px);letter-spacing:-.02em}
+.brand p{margin:0;color:var(--lime);font-size:16px;max-width:60ch}
+.work{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+@media(min-width:960px){.work{grid-template-columns:minmax(0,1fr) 360px;align-items:start}}
+.view{background:var(--g3);border-radius:14px;overflow:hidden;position:relative}
+#cv{display:block;width:100%;height:min(62vh,560px);touch-action:none;cursor:crosshair}
+.empty{position:absolute;inset:0;display:grid;place-content:center;justify-items:center;gap:12px;text-align:center;padding:20px}
+.empty p{margin:0;color:var(--lime);max-width:34ch}
+.big{background:var(--lime);color:var(--g3);border:0;border-radius:12px;padding:14px 22px;font-weight:700;font-size:18px;min-height:52px;cursor:pointer}
+.ghost{background:transparent;border:1px solid #ffffff55;color:#fff;border-radius:10px;padding:10px 14px;min-height:44px;cursor:pointer}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px;background:var(--g2)}
+.tools .sp{flex:1}
+.seg{display:inline-flex;border:1px solid #ffffff44;border-radius:10px;overflow:hidden}
+.seg button{background:transparent;border:0;color:#fff;padding:8px 12px;min-height:44px;cursor:pointer}
+.seg button[aria-pressed=true]{background:var(--lime);color:var(--g3);font-weight:700}
+.tbtn{background:transparent;border:1px solid #ffffff44;color:#fff;border-radius:10px;min-width:44px;min-height:44px;padding:0 10px;cursor:pointer}
+.hint{color:var(--lime);font-size:14px;padding:8px 12px 10px;margin:0;background:var(--g2)}
+#vidbox{display:none;padding:10px;background:var(--g2);gap:8px;flex-wrap:wrap;align-items:center}
+#vidbox input[type=range]{flex:1 1 200px;accent-color:var(--lime);min-height:44px}
+#vid{display:none;width:100%;max-height:min(62vh,560px);background:#000}
+:focus-visible{outline:3px solid var(--coral);outline-offset:2px}
+</style>
+<section class="top">
+  <div class="wrap">
+    <div class="brand"><h1>TrueSharp</h1><p>Sharpens blurred or pixelated number plates, text and faces from the pixels that are really there. It never invents detail, and it tells you how far to trust the result.</p></div>
+    <div class="work">
+      <div>
+        <div class="view" id="view">
+          <canvas id="cv" aria-label="Image viewer. Drag to select the area to sharpen."></canvas>
+          <video id="vid" playsinline muted preload="auto"></video>
+          <div class="empty" id="empty">
+            <button class="big" id="openBtn">Open photo or video</button>
+            <p>Or paste or drop an image here. Dashcam and CCTV videos work too: pick the clearest frame.</p>
+            <button class="ghost" id="sampleBtn">Try a sample blurred plate</button>
+          </div>
+        </div>
+        <div id="vidbox">
+          <button class="tbtn" id="fPrev" aria-label="Previous frame">◀</button>
+          <input type="range" id="vSeek" min="0" max="1000" value="0" aria-label="Video position">
+          <button class="tbtn" id="fNext" aria-label="Next frame">▶</button>
+          <button class="big" id="useFrame" style="padding:8px 14px;font-size:16px;min-height:44px">Use this frame</button>
+        </div>
+        <div class="tools" id="tools" hidden>
+          <div class="seg" role="group" aria-label="Touch mode">
+            <button id="mSel" aria-pressed="true">Select area</button><button id="mMove" aria-pressed="false">Move</button>
+          </div>
+          <button class="tbtn" id="zIn" aria-label="Zoom in">+</button>
+          <button class="tbtn" id="zOut" aria-label="Zoom out">−</button>
+          <button class="tbtn" id="zFit">Fit</button>
+          <span class="sp"></span>
+          <button class="tbtn" id="clrSel">Clear area</button>
+          <button class="tbtn" id="newImg">New image</button>
+        </div>
+        <p class="hint" id="hint" hidden></p>
+      </div>
+
+<style>
+.panel{background:var(--bg);color:var(--ink);border-radius:14px;padding:16px;display:grid;gap:14px}
+.panel h2{font-size:20px}
+.fld{display:grid;gap:6px}
+.fld>label,.lab{font-size:14px;font-weight:600;color:var(--mut)}
+.pills{display:flex;flex-wrap:wrap;gap:6px}
+.pills button{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:8px 14px;min-height:44px;cursor:pointer}
+.pills button[aria-pressed=true]{background:var(--g);color:#fff;border-color:var(--g)}
+select{border:1px solid var(--line);background:var(--card);border-radius:10px;padding:10px;min-height:44px;font-size:16px}
+.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+.rng{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:center}
+.rng input{accent-color:var(--g);min-height:36px;width:100%}
+.rng output{font-variant-numeric:tabular-nums;font-size:14px;color:var(--mut);min-width:5ch;text-align:end}
+.det{font-size:14px;color:var(--mut);background:var(--card);border-radius:10px;padding:10px 12px}
+.det b{color:var(--ink)}
+#go{width:100%;background:var(--g);color:#fff;font-size:18px}
+#go:disabled{opacity:.55;cursor:default}
+.prog{height:8px;background:var(--line);border-radius:99px;overflow:hidden}
+.prog i{display:block;height:100%;width:0;background:var(--g);transition:width .2s}
+#stage{font-size:14px;color:var(--mut);margin:4px 0 0}
+.linkb{background:none;border:0;color:var(--g);text-decoration:underline;padding:6px 0;cursor:pointer;justify-self:start;min-height:36px}
+:root[data-theme=dark] .linkb{color:var(--lime)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .linkb{color:var(--lime)}}
+</style>
+      <aside class="panel" id="panel">
+        <h2>Sharpen</h2>
+        <div class="fld">
+          <span class="lab">What's in the area?</span>
+          <div class="pills" id="subj" role="group" aria-label="Subject">
+            <button data-v="text" aria-pressed="true">Number plate or text</button><button data-v="face" aria-pressed="false">Face</button><button data-v="other" aria-pressed="false">Other</button>
+          </div>
+        </div>
+        <div id="textOpts" class="row2">
+          <div class="fld"><label for="cnt">Characters</label>
+            <select id="cnt"><option value="0">Count automatically</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option selected>6</option><option>7</option><option>8</option><option>9</option><option>10</option></select></div>
+          <div class="fld"><label for="cset">Type</label>
+            <select id="cset"><option value="alnum">Letters + numbers</option><option value="digits">Numbers only</option></select></div>
+          <div class="fld" style="grid-column:1/-1"><label for="pol">Text colour</label>
+            <select id="pol"><option value="auto">Detect automatically</option><option value="dark">Dark text on light plate</option><option value="light">Light text on dark plate</option></select></div>
+        </div>
+        <div class="fld">
+          <span class="lab">Blur</span>
+          <div class="det" id="blurDet">Measured automatically from your image when you press Sharpen.</div>
+          <button class="linkb" id="manBtn" aria-expanded="false">Adjust the blur by hand</button>
+          <div id="man" hidden style="display:grid;gap:10px">
+            <div class="pills" id="btype" role="group" aria-label="Blur type">
+              <button data-v="motion" aria-pressed="true">Motion</button><button data-v="focus" aria-pressed="false">Out of focus</button><button data-v="pixel" aria-pressed="false">Pixelated</button>
+            </div>
+            <div class="rng" id="rL"><label for="iL">Motion length (px)</label><output id="oL"></output><input id="iL" type="range" min="0" max="40" step="0.5" value="6"></div>
+            <div class="rng" id="rT"><label for="iT">Motion direction (°)</label><output id="oT"></output><input id="iT" type="range" min="0" max="179" step="1" value="0"></div>
+            <div class="rng" id="rS"><label for="iS">Softness (px)</label><output id="oS"></output><input id="iS" type="range" min="0" max="6" step="0.05" value="1"></div>
+            <div class="rng" id="rB"><label for="iB">Block size (px)</label><output id="oB"></output><input id="iB" type="range" min="2" max="40" step="1" value="8"></div>
+            <button class="linkb" id="autoBtn">Go back to automatic</button>
+          </div>
+        </div>
+        <div class="row2">
+          <div class="fld"><label for="str">Detail vs. smoothness</label>
+            <select id="str"><option value="0.5">More detail</option><option value="1" selected>Balanced</option><option value="2">Smoother</option><option value="4">Much smoother</option></select></div>
+          <div class="fld"><label for="scl">Enlarge</label>
+            <select id="scl"><option value="0">Automatic</option><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="4">4×</option></select></div>
+        </div>
+        <button class="big" id="go" disabled>Sharpen</button>
+        <div id="progBox" hidden><div class="prog"><i id="progBar"></i></div><p id="stage"></p></div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<style>
+.res{padding:26px 0 40px}
+.verdict{display:grid;gap:10px;margin-bottom:18px}
+.verdict h2{font-size:clamp(26px,5vw,40px)}
+.plate{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0}
+.ch{border:2px solid var(--line);border-radius:10px;padding:6px 6px 4px;min-width:52px;text-align:center;background:var(--card)}
+@media(min-width:600px){.ch{min-width:64px}}
+.ch b{display:block;font-size:clamp(26px,7vw,34px);line-height:1.05;font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+.ch .p{font-size:14px;font-weight:700}
+.ch .alt{font-size:13px;color:var(--mut);font-family:ui-monospace,Menlo,Consolas,monospace}
+.ch.low{border-color:var(--coral)}
+.ch.low .p{color:var(--coral)}
+.ch.hi .p{color:var(--ok)}
+.lead{font-size:18px;margin:0;max-width:70ch}
+.lead b.k{font-size:22px}
+.cmp{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+@media(min-width:800px){.cmp{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+figure{margin:0;display:grid;gap:6px}
+figcaption{font-size:14px;font-weight:600;color:var(--mut)}
+.stack{position:relative;background:#000;border-radius:10px;overflow:hidden}
+.stack img,.stack canvas{display:block;width:100%;height:auto}
+.stack canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.px{image-rendering:pixelated}
+.acts{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 22px}
+.chip{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:8px 14px;min-height:44px;cursor:pointer}
+.chip[aria-pressed=true]{background:var(--g);color:#fff;border-color:var(--g)}
+.mets{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+@media(min-width:800px){.mets{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.met{border:1px solid var(--line);border-radius:12px;padding:14px;display:grid;gap:6px}
+.met h3{font-size:16px;display:flex;gap:8px;align-items:center}
+.met p{margin:0;font-size:15px;color:var(--mut)}
+.met .v{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums}
+.bar{height:10px;border-radius:99px;background:var(--line);overflow:hidden}
+.bar i{display:block;height:100%;background:var(--g)}
+.bar i.bad{background:var(--coral)}
+.dot{width:12px;height:12px;border-radius:50%;flex:none;background:var(--ok)}
+.dot.mid{background:#d9a400}.dot.bad{background:var(--coral)}
+.dori{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin:6px 0}
+.dori div{padding:8px 6px;border-radius:8px;background:var(--card);font-size:13px;text-align:center;border:2px solid transparent}
+.dori div.on{border-color:var(--g);font-weight:700}
+.dori div.was{border-style:dashed;border-color:var(--mut)}
+.note{font-size:14px;color:var(--mut);margin:0}
+details{border-top:1px solid var(--line);margin-top:24px;padding-top:12px}
+summary{cursor:pointer;font-weight:700;min-height:36px}
+details p,details li{max-width:72ch}
+.warn{border-left:4px solid var(--coral);padding:8px 12px;background:var(--card);border-radius:6px;margin:0}
+</style>
+<section class="res" id="res" hidden>
+  <div class="wrap">
+    <div class="verdict" id="verdict"></div>
+    <div class="cmp">
+      <figure><figcaption>Your image</figcaption><div class="stack"><img id="imB" alt="Original selected area"></div></figure>
+      <figure><figcaption id="capA">Sharpened</figcaption><div class="stack"><img id="imA" alt="Sharpened area"><canvas id="ovl"></canvas></div></figure>
+    </div>
+    <div class="acts">
+      <button class="chip" id="tRel" aria-pressed="false">Show unreliable areas</button>
+      <button class="chip" id="tBox" aria-pressed="true">Show character boxes</button>
+      <button class="chip" id="saveBtn">Save sharpened image</button>
+      <button class="chip" id="shareBtn" hidden>Share</button>
+    </div>
+    <p class="note" id="saveNote" hidden>If saving doesn't start, press and hold the sharpened image to save it.</p>
+    <div class="mets" id="mets"></div>
+    <details>
+      <summary>How it works, and what it can't do</summary>
+      <p>Blur and pixelation follow known physics: every pixel you see is an average of the real scene around it. TrueSharp measures that averaging from your image (the motion length and direction, the focus spread, or the mosaic block size), then solves for the sharpest image that, when blurred the same way, reproduces your photo. The only assumption is that edges are sharp and flat areas are flat. It has no library of faces or plates to borrow from, so it cannot invent features that aren't in the pixels.</p>
+      <ul>
+        <li><b>Blur measurement.</b> It restores the image with steadily larger trial blurs. Up to the true blur, the result still reproduces your photo. Beyond it, it can't. The point where it stops fitting is the measured blur. On test images this lands within about 15% of the true value.</li>
+        <li><b>Faithfulness check.</b> The sharpened result is blurred again with the measured blur and compared with your original. A big mismatch means the blur model doesn't fit and the result shouldn't be trusted.</li>
+        <li><b>Unreliable areas.</b> The restoration is repeated with the blur estimate nudged ±15% and fresh noise. Pixels that change a lot are marked in coral: don't read detail there.</li>
+        <li><b>Reading characters.</b> Each character is read by rendering every letter and number with the same measured blur, noise and pixelation, then comparing those renderings with your original pixels, not with the sharpened picture. The percentages come from that comparison.</li>
+        <li><b>Accuracy self-test.</b> It then makes a few hundred random characters at the same size, blur and noise as yours, with varied fonts and alignment, and counts how many it reads correctly. That gives the per-character accuracy for your image's quality. On independent test plates the self-test was within about 5 percentage points of the real hit rate, slightly optimistic. The chance of the whole plate being right is capped by this self-test.</li>
+        <li><b>Faces.</b> Faces are rated with the pixels-across-the-face scale from the CCTV standard IEC 62676-4: about 4 for detecting a person, 10 to observe, 20 to recognise someone you know, 40 to identify a stranger. TrueSharp counts the effective pixels after blur and noise, before and after sharpening.</li>
+      </ul>
+      <p class="warn">Limits: information destroyed by blur, compression or pixelation can't be recovered, by this or any honest tool. "AI enhancers" that show crisp faces or plates from unreadable images are guessing, and their output must not be used to identify anyone. Treat any reading below about 90% as a lead to check, not a fact. Characters are matched against common sans-serif fonts. Unusual plate fonts, custom plates and multi-line text lower accuracy.</p>
+      <p class="note">Everything runs on your device. Your images are never uploaded.</p>
+    </details>
+  </div>
+</section>
+<input type="file" id="file" accept="image/*,video/*" hidden>
+<script id="engine">
+// TrueSharp engine: physics-based restoration + honest accuracy estimates. No DOM.
+var TSE = (function () {
+'use strict';
+
+// ---------- small utils ----------
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function sortedCopy(a) { var b = Float64Array.from(a); b.sort(); return b; }
+function median(a) { if (!a.length) return 0; var b = sortedCopy(a), n = b.length; return n % 2 ? b[(n - 1) >> 1] : 0.5 * (b[n / 2 - 1] + b[n / 2]); }
+function pct(a, q) { if (!a.length) return 0; var b = sortedCopy(a); return b[clamp(Math.round(q * (b.length - 1)), 0, b.length - 1)]; }
+function rng(seed) { var s = seed >>> 0; return function () { s = (s + 0x6D2B79F5) >>> 0; var t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function gaussRand(r) { var u = 1 - r(), v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+function sinc(x) { if (Math.abs(x) < 1e-6) return 1; var p = Math.PI * x; return Math.sin(p) / p; }
+
+// ---------- colour ----------
+function toYCC(rgba, w, h) {
+  var n = w * h, Y = new Float32Array(n), Cb = new Float32Array(n), Cr = new Float32Array(n);
+  for (var i = 0; i < n; i++) {
+    var r = rgba[4 * i] / 255, g = rgba[4 * i + 1] / 255, b = rgba[4 * i + 2] / 255;
+    var y = 0.299 * r + 0.587 * g + 0.114 * b;
+    Y[i] = y; Cb[i] = 0.564 * (b - y); Cr[i] = 0.713 * (r - y);
+  }
+  return { Y: Y, Cb: Cb, Cr: Cr };
+}
+function fromYCC(Y, Cb, Cr, n, gray) {
+  var o = new Uint8ClampedArray(n * 4);
+  for (var i = 0; i < n; i++) {
+    var y = Y[i], cb = gray ? 0 : Cb[i], cr = gray ? 0 : Cr[i];
+    o[4 * i] = 255 * (y + 1.403 * cr); o[4 * i + 1] = 255 * (y - 0.344 * cb - 0.714 * cr); o[4 * i + 2] = 255 * (y + 1.773 * cb); o[4 * i + 3] = 255;
+  }
+  return o;
+}
+
+// ---------- pixelation (mosaic) detection ----------
+function periodScan(P) {
+  var n = P.length, tot = 0, i;
+  for (i = 0; i < n; i++) tot += P[i];
+  var out = [];
+  if (tot < 1e-9 || n < 8) return out;
+  var idx = [], val = [];
+  for (i = 0; i < n; i++) if (P[i] > tot * 1e-4) { idx.push(i); val.push(P[i]); }
+  var pmax = Math.min(64, n / 2.2);
+  for (var p = 2; p <= pmax; p += 0.02) {
+    var k = 2 * Math.PI / p, c = 0, s = 0;
+    for (var j = 0; j < idx.length; j++) { var a = k * idx[j]; c += val[j] * Math.cos(a); s += val[j] * Math.sin(a); }
+    out.push({ p: p, r: Math.hypot(c, s) / tot, ph: Math.atan2(s, c) });
+  }
+  return out;
+}
+function periodCandidates(scan) {
+  var c = [];
+  for (var i = 1; i < scan.length - 1; i++) {
+    var s = scan[i];
+    if (s.r >= 0.45 && s.r >= scan[i - 1].r && s.r >= scan[i + 1].r) {
+      var x0 = (s.ph / (2 * Math.PI)) * s.p; x0 = ((x0 % s.p) + s.p) % s.p;
+      c.push({ p: s.p, r: s.r, x0: x0 });
+    }
+  }
+  c.sort(function (a, b) { return b.p - a.p; });
+  return c;
+}
+function cellRange(k, x0, p, shrink, lim) {
+  var xs = x0 + k * p, xe = xs + p;
+  var a = Math.ceil(xs + shrink - 0.5), b = Math.ceil(xe - shrink - 0.5) - 1;
+  return [Math.max(0, a), Math.min(lim - 1, b)];
+}
+function gridFlatness(Y, w, h, g) {
+  var kx0 = Math.ceil(-g.x0 / g.px), kx1 = Math.floor((w - g.x0) / g.px) - 1;
+  var ky0 = Math.ceil(-g.y0 / g.py), ky1 = Math.floor((h - g.y0) / g.py) - 1;
+  var sx = g.px >= 4 ? 0.2 * g.px : 0, sy = g.py >= 4 ? 0.2 * g.py : 0;
+  var meds = [], mads = [];
+  for (var ky = ky0; ky <= ky1; ky++) for (var kx = kx0; kx <= kx1; kx++) {
+    var rx = cellRange(kx, g.x0, g.px, sx, w), ry = cellRange(ky, g.y0, g.py, sy, h);
+    var v = [];
+    for (var y = ry[0]; y <= ry[1]; y++) for (var x = rx[0]; x <= rx[1]; x++) v.push(Y[y * w + x]);
+    if (v.length < 2) continue;
+    var m = median(v), d = [];
+    for (var j = 0; j < v.length; j++) d.push(Math.abs(v[j] - m));
+    meds.push(m); mads.push(median(d) + 0.25 * (pct(d, 0.9)));
+  }
+  if (meds.length < 6) return { ok: false, flat: 9, n: meds.length };
+  var mu = 0; for (var i = 0; i < meds.length; i++) mu += meds[i]; mu /= meds.length;
+  var sd = 0; for (i = 0; i < meds.length; i++) sd += (meds[i] - mu) * (meds[i] - mu); sd = Math.sqrt(sd / meds.length);
+  var mm = 0; for (i = 0; i < mads.length; i++) mm += mads[i]; mm /= mads.length;
+  return { ok: sd > 0.015, flat: mm / (sd + 1e-6), n: meds.length };
+}
+function detectMosaic(Y0, w0, h0) {
+  if (w0 < 8 || h0 < 8) return null;
+  // analyse at most a 420x420 central crop
+  var cw = Math.min(w0, 420), chh = Math.min(h0, 420), bx = (w0 - cw) >> 1, by = (h0 - chh) >> 1, Y = new Float32Array(cw * chh), w = cw, h = chh, x, y;
+  for (y = 0; y < h; y++) for (x = 0; x < w; x++) Y[y * w + x] = Y0[(y + by) * w0 + x + bx];
+  var Px = new Float64Array(w), Py = new Float64Array(h);
+  for (y = 0; y < h; y++) for (x = 1; x < w; x++) Px[x] += Math.abs(Y[y * w + x] - Y[y * w + x - 1]);
+  for (y = 1; y < h; y++) for (x = 0; x < w; x++) Py[y] += Math.abs(Y[y * w + x] - Y[(y - 1) * w + x]);
+  var cx = periodCandidates(periodScan(Px)), cy = periodCandidates(periodScan(Py));
+  cx.sort(function (a, b) { return b.r - a.r; }); cy.sort(function (a, b) { return b.r - a.r; });
+  cx = cx.slice(0, 16); cy = cy.slice(0, 16);
+  var best = null;
+  for (var i = 0; i < cx.length; i++) for (var j = 0; j < cy.length; j++) {
+    var a = cx[i], b = cy[j];
+    if (Math.max(a.p, b.p) / Math.min(a.p, b.p) > 1.35) continue;
+    if (best && a.p * b.p <= best.score) continue;
+    var g = { px: a.p, x0: a.x0, py: b.p, y0: b.x0 };
+    var f = gridFlatness(Y, w, h, g);
+    if (f.ok && f.flat < 0.14) best = { px: a.p, py: b.p, x0: ((a.x0 + bx) % a.p + a.p) % a.p, y0: ((b.x0 + by) % b.p + b.p) % b.p, score: a.p * b.p, flat: f.flat };
+  }
+  if (best) { // snap near-integer periods
+    if (Math.abs(best.px - Math.round(best.px)) < 0.06) best.px = Math.round(best.px);
+    if (Math.abs(best.py - Math.round(best.py)) < 0.06) best.py = Math.round(best.py);
+  }
+  return best;
+}
+
+function gridForBlock(Y, w, h, p) {
+  var Px = new Float64Array(w), Py = new Float64Array(h), x, y;
+  for (y = 0; y < h; y++) for (x = 1; x < w; x++) Px[x] += Math.abs(Y[y * w + x] - Y[y * w + x - 1]);
+  for (y = 1; y < h; y++) for (x = 0; x < w; x++) Py[y] += Math.abs(Y[y * w + x] - Y[(y - 1) * w + x]);
+  function ph(P) { var c = 0, s = 0, k = 2 * Math.PI / p; for (var i = 0; i < P.length; i++) { c += P[i] * Math.cos(k * i); s += P[i] * Math.sin(k * i); } var o = Math.atan2(s, c) / k; return ((o % p) + p) % p; }
+  return { px: p, py: p, x0: ph(Px), y0: ph(Py), manual: true };
+}
+
+// ---------- coarse sample grid ----------
+// Returns the observed samples on the "information grid": one sample per mosaic block, or the pixels themselves.
+function buildCoarse(ycc, w, h, grid) {
+  var Y = ycc.Y, Cb = ycc.Cb, Cr = ycc.Cr;
+  if (!grid) {
+    return { cw: w, ch: h, y: Float32Array.from(Y), cb: Float32Array.from(Cb), cr: Float32Array.from(Cr), mask: new Uint8Array(w * h).fill(1), cell: 1, ox: 0, oy: 0, mosaic: false, npix: 1, jitter: 0 };
+  }
+  var kx0 = Math.floor(-grid.x0 / grid.px), kx1 = Math.ceil((w - grid.x0) / grid.px) - 1;
+  var ky0 = Math.floor(-grid.y0 / grid.py), ky1 = Math.ceil((h - grid.y0) / grid.py) - 1;
+  var cw = kx1 - kx0 + 1, ch = ky1 - ky0 + 1, n = cw * ch;
+  var yv = new Float32Array(n), cb = new Float32Array(n), cr = new Float32Array(n), mask = new Uint8Array(n);
+  var sx = grid.px >= 4 ? 0.2 * grid.px : 0, sy = grid.py >= 4 ? 0.2 * grid.py : 0;
+  var devs = [], counts = [];
+  for (var j = 0; j < ch; j++) for (var i = 0; i < cw; i++) {
+    var c = j * cw + i, rx = cellRange(kx0 + i, grid.x0, grid.px, sx, w), ry = cellRange(ky0 + j, grid.y0, grid.py, sy, h);
+    if (rx[1] < rx[0] || ry[1] < ry[0]) { rx = cellRange(kx0 + i, grid.x0, grid.px, 0, w); ry = cellRange(ky0 + j, grid.y0, grid.py, 0, h); }
+    if (rx[1] < rx[0] || ry[1] < ry[0]) continue;
+    var v = [], sb = 0, sr = 0;
+    for (var yy = ry[0]; yy <= ry[1]; yy++) for (var xx = rx[0]; xx <= rx[1]; xx++) { var q = yy * w + xx; v.push(Y[q]); sb += Cb[q]; sr += Cr[q]; }
+    var m = median(v);
+    yv[c] = m; cb[c] = sb / v.length; cr[c] = sr / v.length; mask[c] = 1;
+    for (var t = 0; t < v.length; t++) devs.push(Math.abs(v[t] - m));
+    counts.push(v.length);
+  }
+  var sigPix = 1.4826 * median(devs), np = median(counts) || 1;
+  return { cw: cw, ch: ch, y: yv, cb: cb, cr: cr, mask: mask, cell: (grid.px + grid.py) / 2, cellx: grid.px, celly: grid.py,
+    ox: grid.x0 + kx0 * grid.px, oy: grid.y0 + ky0 * grid.py, mosaic: true, npix: np, jitter: sigPix };
+}
+
+// ---------- noise ----------
+function estNoise(Y, w, h) {
+  if (w < 5 || h < 5) return 0.004;
+  var vals = [], grads = [];
+  for (var y = 1; y < h - 1; y++) for (var x = 1; x < w - 1; x++) {
+    var i = y * w + x;
+    var l = Y[i - w - 1] - 2 * Y[i - w] + Y[i - w + 1] - 2 * Y[i - 1] + 4 * Y[i] - 2 * Y[i + 1] + Y[i + w - 1] - 2 * Y[i + w] + Y[i + w + 1];
+    var gx = (Y[i - w + 1] + 2 * Y[i + 1] + Y[i + w + 1]) - (Y[i - w - 1] + 2 * Y[i - 1] + Y[i + w - 1]);
+    var gy = (Y[i + w - 1] + 2 * Y[i + w] + Y[i + w + 1]) - (Y[i - w - 1] + 2 * Y[i - w] + Y[i - w + 1]);
+    vals.push(Math.abs(l)); grads.push(Math.hypot(gx, gy));
+  }
+  var thr = pct(grads, 0.4), s = 0, k = 0;
+  for (var j = 0; j < vals.length; j++) if (grads[j] <= thr) { s += vals[j]; k++; }
+  var sig = k ? Math.sqrt(Math.PI / 2) / 6 * (s / k) : 0.004;
+  return Math.max(sig, 0.0015);
+}
+
+// ---------- blur estimation from edge profiles ----------
+function bilin(Y, w, h, x, y) {
+  var x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0;
+  x0 = clamp(x0, 0, w - 2); y0 = clamp(y0, 0, h - 2);
+  var i = y0 * w + x0;
+  return (Y[i] * (1 - fx) + Y[i + 1] * fx) * (1 - fy) + (Y[i + w] * (1 - fx) + Y[i + w + 1] * fx) * fy;
+}
+// calibration of measured lobe variance (fitted on synthetic edges)
+var CAL = { base: 0.2456, ga: 0.781, mo: 0.083 };
+function edgeSamples(Y, w, h) {
+  var n = w * h, gx = new Float32Array(n), gy = new Float32Array(n), gm = new Float32Array(n), x, y, i;
+  for (y = 1; y < h - 1; y++) for (x = 1; x < w - 1; x++) {
+    i = y * w + x;
+    gx[i] = ((Y[i - w + 1] + 2 * Y[i + 1] + Y[i + w + 1]) - (Y[i - w - 1] + 2 * Y[i - 1] + Y[i + w - 1])) / 8;
+    gy[i] = ((Y[i + w - 1] + 2 * Y[i + w] + Y[i + w + 1]) - (Y[i - w - 1] + 2 * Y[i - w] + Y[i - w + 1])) / 8;
+    gm[i] = Math.hypot(gx[i], gy[i]);
+  }
+  var all = []; for (i = 0; i < n; i++) if (gm[i] > 0) all.push(gm[i]);
+  var gmax = pct(all, 0.99); if (gmax <= 0) return [];
+  var cand = [];
+  for (y = 2; y < h - 2; y++) for (x = 2; x < w - 2; x++) {
+    i = y * w + x; var g = gm[i];
+    if (g < 0.3 * gmax) continue;
+    var ux = gx[i] / g, uy = gy[i] / g;
+    if (g < bilin(gm, w, h, x + ux, y + uy) || g < bilin(gm, w, h, x - ux, y - uy)) continue;
+    cand.push(i);
+  }
+  cand.sort(function (a, b) { return gm[b] - gm[a]; });
+  var taken = new Uint8Array(n), out = [], R = 12;
+  for (var c = 0; c < cand.length && out.length < 700; c++) {
+    i = cand[c]; if (taken[i]) continue;
+    x = i % w; y = (i / w) | 0;
+    for (var dy = -1; dy <= 1; dy++) for (var dx = -1; dx <= 1; dx++) { var q = (y + dy) * w + x + dx; if (q >= 0 && q < n) taken[q] = 1; }
+    var gg = gm[i], vx = gx[i] / gg, vy = gy[i] / gg;
+    var step = 0.25, m = Math.round(R / step), prof = new Float64Array(2 * m + 1), okc = 0;
+    for (var t = -m; t <= m; t++) {
+      var px = x + t * step * vx, py = y + t * step * vy;
+      if (px < 0 || py < 0 || px > w - 1 || py > h - 1) { prof[t + m] = NaN; continue; }
+      prof[t + m] = bilin(Y, w, h, px, py); okc++;
+    }
+    var d = new Float64Array(2 * m + 1);
+    for (t = 1; t < 2 * m; t++) d[t] = (prof[t + 1] - prof[t - 1]) / (2 * step);
+    var pk = m, pv = d[m];
+    for (t = m - 4; t <= m + 4; t++) if (d[t] > pv) { pv = d[t]; pk = t; }
+    if (!(pv > 0)) continue;
+    var thr = 0.12 * pv, lo = pk, hi = pk;
+    while (lo > 1 && d[lo - 1] > thr && !isNaN(prof[lo - 2])) lo--;
+    while (hi < 2 * m - 1 && d[hi + 1] > thr && !isNaN(prof[hi + 2])) hi++;
+    if (lo <= 1 || hi >= 2 * m - 1) continue; // truncated
+    // is the next (opposite) edge crowding this one, as inside a thin letter stroke?
+    var span = Math.max(4, Math.round(1.5 * (hi - lo))), crowd = false;
+    for (t = hi + 1; t <= Math.min(2 * m - 1, hi + span); t++) if (d[t] < -0.25 * pv) { crowd = true; break; }
+    for (t = lo - 1; t >= Math.max(1, lo - span) && !crowd; t--) if (d[t] < -0.25 * pv) { crowd = true; break; }
+    var sw = 0, sm = 0, sv = 0;
+    for (t = lo; t <= hi; t++) { sw += d[t]; sm += d[t] * t; }
+    var mu = sm / sw;
+    for (t = lo; t <= hi; t++) sv += d[t] * (t - mu) * (t - mu);
+    var v = sv / sw * step * step, dI = sw * step;
+    if (dI < 0.04) continue;
+    var phi = Math.atan2(vy, vx); if (phi < 0) phi += Math.PI; if (phi >= Math.PI) phi -= Math.PI;
+    out.push({ phi: phi, v: v, w: dI, clean: !crowd });
+  }
+  return out;
+}
+function estBlur(Y, w, h) {
+  var s0 = edgeSamples(Y, w, h), cl = s0.filter(function (e) { return e.clean; });
+  var s = cl.length >= 20 ? cl : s0;
+  if (s.length < 6) return { type: 'gauss', sigma: 1.0, L: 0, theta: 0, edges: s.length, conf: 'low', clean: 0, cleanFrac: 0 };
+  // bin by orientation, robust medians
+  var NB = 12, bins = []; for (var b = 0; b < NB; b++) bins.push([]);
+  for (var i = 0; i < s.length; i++) bins[Math.min(NB - 1, Math.floor(s[i].phi / Math.PI * NB))].push(s[i].v);
+  var A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], rhs = [0, 0, 0], used = 0, angs = [];
+  for (b = 0; b < NB; b++) {
+    if (bins[b].length < 3) continue;
+    var phi = (b + 0.5) / NB * Math.PI, vm = median(bins[b]), wt = Math.sqrt(bins[b].length);
+    var f = [1, Math.cos(2 * phi), Math.sin(2 * phi)];
+    for (var r = 0; r < 3; r++) { rhs[r] += wt * f[r] * vm; for (var c2 = 0; c2 < 3; c2++) A[r][c2] += wt * f[r] * f[c2]; }
+    used++; angs.push(phi);
+  }
+  var vAll = median(s.map(function (e) { return e.v; }));
+  var res = { edges: s.length, conf: s.length > 40 ? 'good' : 'fair', clean: cl.length, cleanFrac: s0.length ? cl.length / s0.length : 0 };
+  var aniso = 0, theta = 0, iso = vAll;
+  if (used >= 3) {
+    var sol = solve3(A, rhs);
+    if (sol) { iso = sol[0]; aniso = Math.hypot(sol[1], sol[2]); theta = Math.atan2(sol[2], sol[1]) / 2; }
+  } else if (used === 2) {
+    // only two orientations (e.g. horizontal/vertical strokes): fit along them
+    var b1 = -1, b2 = -1; for (b = 0; b < NB; b++) if (bins[b].length >= 3) { if (b1 < 0) b1 = b; else b2 = b; }
+    var v1 = median(bins[b1]), v2 = median(bins[b2]);
+    var p1 = (b1 + 0.5) / NB * Math.PI, p2 = (b2 + 0.5) / NB * Math.PI;
+    iso = (v1 + v2) / 2; aniso = Math.abs(v1 - v2) / 2; theta = v1 > v2 ? p1 : p2;
+  }
+  // model: v = base + ga*sigma^2 + mo*L^2*cos^2(phi-theta)  =>  iso = base+ga s^2 + mo L^2/2 ; aniso = mo L^2/2
+  var L2 = 2 * aniso / CAL.mo;
+  var s2 = (iso - CAL.base - CAL.mo * L2 / 2) / CAL.ga;
+  var L = Math.sqrt(Math.max(0, L2)), sg = Math.sqrt(Math.max(0, s2));
+  if (L < 1.6 || aniso < 0.18 * iso) { // treat as isotropic
+    var s2i = (vAll - CAL.base) / CAL.ga;
+    res.type = 'gauss'; res.sigma = Math.sqrt(Math.max(0, s2i)); res.L = 0; res.theta = 0;
+  } else {
+    res.type = 'motion'; res.sigma = sg; res.L = L; res.theta = ((-theta * 180 / Math.PI) % 180 + 180) % 180; // image y points down; report maths angle
+  }
+  res.spread = pct(s.map(function (e) { return e.v; }), 0.75) - pct(s.map(function (e) { return e.v; }), 0.25);
+  return res;
+}
+function solve3(A, b) {
+  var M = [A[0].concat([b[0]]), A[1].concat([b[1]]), A[2].concat([b[2]])];
+  for (var c = 0; c < 3; c++) {
+    var p = c; for (var r = c + 1; r < 3; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-9) return null;
+    var t = M[c]; M[c] = M[p]; M[p] = t;
+    for (r = 0; r < 3; r++) if (r !== c) { var f = M[r][c] / M[c][c]; for (var k = c; k < 4; k++) M[r][k] -= f * M[c][k]; }
+  }
+  return [M[0][3] / M[0][0], M[1][3] / M[1][1], M[2][3] / M[2][2]];
+}
+
+// ---------- PSF kernel on the information grid ----------
+function makeKernel(psf) {
+  var s = Math.max(0, psf.sigma || 0), L = (psf.type === 'motion' || psf.L > 0) ? Math.max(0, psf.L || 0) : 0;
+  var th = (psf.theta || 0) * Math.PI / 180, se = Math.sqrt(s * s + 0.09);
+  if (s < 0.05 && L < 0.5) return { r: 0, taps: [{ dx: 0, dy: 0, w: 1 }], ident: true };
+  if (L < 0.5) { // separable Gaussian
+    var rg = Math.max(1, Math.ceil(3 * se)), g1 = new Float32Array(2 * rg + 1), gs = 0;
+    for (var gi = -rg; gi <= rg; gi++) { g1[gi + rg] = Math.exp(-gi * gi / (2 * se * se)); gs += g1[gi + rg]; }
+    for (gi = 0; gi < g1.length; gi++) g1[gi] /= gs;
+    var tp = []; for (var yy = -rg; yy <= rg; yy++) for (var xx = -rg; xx <= rg; xx++) tp.push({ dx: xx, dy: yy, w: g1[xx + rg] * g1[yy + rg] });
+    return { r: rg, taps: tp, ident: false, sep: g1 };
+  }
+  var r = Math.ceil(L / 2 + 3 * se), dim = 2 * r + 1, k = new Float64Array(dim * dim);
+  var np = Math.max(1, Math.ceil(L * 4)), cx = Math.cos(th), sy = -Math.sin(th); // image y axis points down
+  for (var p = 0; p < np; p++) {
+    var t = np === 1 ? 0 : (p / (np - 1) - 0.5) * L;
+    var mx = t * cx, my = t * sy;
+    for (var y = -r; y <= r; y++) for (var x = -r; x <= r; x++) {
+      var d2 = (x - mx) * (x - mx) + (y - my) * (y - my);
+      k[(y + r) * dim + x + r] += Math.exp(-d2 / (2 * se * se));
+    }
+  }
+  var sum = 0; for (var i = 0; i < k.length; i++) sum += k[i];
+  var taps = [], mx2 = 0; for (i = 0; i < k.length; i++) mx2 = Math.max(mx2, k[i]);
+  var kept = 0;
+  for (y = -r; y <= r; y++) for (x = -r; x <= r; x++) { var v = k[(y + r) * dim + x + r]; if (v > mx2 * 2e-3) { taps.push({ dx: x, dy: y, w: v }); kept += v; } }
+  for (i = 0; i < taps.length; i++) taps[i].w /= kept;
+  return { r: r, taps: taps, ident: false };
+}
+// out = K * inp on a w x h grid, zero outside
+var SEPBUF = null;
+function conv(inp, out, w, h, K) {
+  if (K.ident) { out.set(inp); return; }
+  if (K.sep) {
+    var g = K.sep, r = (g.length - 1) >> 1, n = w * h;
+    if (!SEPBUF || SEPBUF.length < n) SEPBUF = new Float32Array(n);
+    var tmp = SEPBUF;
+    for (var y = 0; y < h; y++) { var ro = y * w; for (var x = 0; x < w; x++) { var acc = 0, a = Math.max(-r, -x), b = Math.min(r, w - 1 - x); for (var k = a; k <= b; k++) acc += g[k + r] * inp[ro + x + k]; tmp[ro + x] = acc; } }
+    for (y = 0; y < h; y++) { var a2 = Math.max(-r, -y), b2 = Math.min(r, h - 1 - y); for (x = 0; x < w; x++) { var acc2 = 0; for (k = a2; k <= b2; k++) acc2 += g[k + r] * tmp[(y + k) * w + x]; out[y * w + x] = acc2; } }
+    return;
+  }
+  out.fill(0);
+  var taps = K.taps;
+  for (var t = 0; t < taps.length; t++) {
+    var dx = taps[t].dx, dy = taps[t].dy, wt = taps[t].w;
+    var y0 = Math.max(0, -dy), y1 = Math.min(h, h - dy), x0 = Math.max(0, -dx), x1 = Math.min(w, w - dx);
+    for (var y = y0; y < y1; y++) {
+      var ro = y * w, ri = (y + dy) * w + dx;
+      for (var x = x0; x < x1; x++) out[ro + x] += wt * inp[ri + x];
+    }
+  }
+}
+// adjoint uses the flipped kernel
+function flipK(K) { if (K.ident || K.sep) return K; return { r: K.r, ident: false, taps: K.taps.map(function (t) { return { dx: -t.dx, dy: -t.dy, w: t.w }; }) }; }
+
+// ---------- TV-regularised reconstruction (primal-dual) ----------
+// Solves  min_x  0.5*S^2*|| D K x - y ||^2_mask + lam*S*TV(x),  0<=x<=1
+// x lives on an S-times finer grid than y; D = SxS box average; K = blur on the information grid.
+function restoreTV(o) {
+  var cw = o.cw, ch = o.ch, S = o.S, y = o.y, mask = o.mask, K = o.K, Kt = flipK(o.K);
+  var W = cw * S, H = ch * S, N = W * H, nc = cw * ch;
+  var x = o.x0 ? Float32Array.from(o.x0) : upsampleBilinear(o.init || y, cw, ch, S);
+  var xb = Float32Array.from(x), px = new Float32Array(N), py = new Float32Array(N), q = new Float32Array(nc);
+  var c1 = new Float32Array(nc), c2 = new Float32Array(nc);
+  var tau = 0.32, sg = 0.32, lam = o.lam * S, inv = 1 / (S * S), iters = o.iters;
+  var cellOf = new Int32Array(N);
+  for (var yy = 0; yy < H; yy++) { var cy = ((yy / S) | 0) * cw; for (var xx = 0; xx < W; xx++) cellOf[yy * W + xx] = cy + ((xx / S) | 0); }
+  for (var it = 0; it < iters; it++) {
+    var i, X, Yy;
+    // dual TV
+    for (Yy = 0; Yy < H; Yy++) {
+      var row = Yy * W;
+      for (X = 0; X < W; X++) {
+        i = row + X;
+        var dx = X < W - 1 ? xb[i + 1] - xb[i] : 0, dy = Yy < H - 1 ? xb[i + W] - xb[i] : 0;
+        var p1 = px[i] + sg * dx, p2 = py[i] + sg * dy, nr = Math.sqrt(p1 * p1 + p2 * p2) / lam;
+        if (nr > 1) { p1 /= nr; p2 /= nr; }
+        px[i] = p1; py[i] = p2;
+      }
+    }
+    // dual data: q = (q + sg*(A xb - S y))/(1+sg), A = S*K*D
+    c1.fill(0);
+    for (i = 0; i < N; i++) c1[cellOf[i]] += xb[i];
+    for (i = 0; i < nc; i++) c1[i] *= inv;
+    conv(c1, c2, cw, ch, K);
+    for (i = 0; i < nc; i++) q[i] = mask[i] ? (q[i] + sg * S * (c2[i] - y[i])) / (1 + sg) : 0;
+    // primal: A^T q = replicate(K^T q)/S
+    conv(q, c1, cw, ch, Kt);
+    var invS = 1 / S;
+    for (Yy = 0; Yy < H; Yy++) {
+      var r2 = Yy * W;
+      for (X = 0; X < W; X++) {
+        i = r2 + X;
+        var div = (X < W - 1 ? px[i] : 0) - (X > 0 ? px[i - 1] : 0) + (Yy < H - 1 ? py[i] : 0) - (Yy > 0 ? py[i - W] : 0);
+        var g = -div + c1[cellOf[i]] * invS;
+        var xn = x[i] - tau * g; xn = xn < 0 ? 0 : xn > 1 ? 1 : xn;
+        xb[i] = 2 * xn - x[i]; x[i] = xn;
+      }
+    }
+    if (o.onIter && (it % 20 === 19)) o.onIter(it + 1, iters);
+  }
+  return x;
+}
+function upsampleBilinear(c, cw, ch, S) {
+  var W = cw * S, H = ch * S, o = new Float32Array(W * H);
+  for (var Y = 0; Y < H; Y++) {
+    var fy = (Y + 0.5) / S - 0.5, y0 = Math.floor(fy), ty = fy - y0, ya = clamp(y0, 0, ch - 1), yb = clamp(y0 + 1, 0, ch - 1);
+    for (var X = 0; X < W; X++) {
+      var fx = (X + 0.5) / S - 0.5, x0 = Math.floor(fx), tx = fx - x0, xa = clamp(x0, 0, cw - 1), xb = clamp(x0 + 1, 0, cw - 1);
+      o[Y * W + X] = (c[ya * cw + xa] * (1 - tx) + c[ya * cw + xb] * tx) * (1 - ty) + (c[yb * cw + xa] * (1 - tx) + c[yb * cw + xb] * tx) * ty;
+    }
+  }
+  return o;
+}
+// forward model D K x on the information grid
+function forward(x, cw, ch, S, K) {
+  var nc = cw * ch, c1 = new Float32Array(nc), c2 = new Float32Array(nc), W = cw * S, H = ch * S;
+  for (var Y = 0; Y < H; Y++) for (var X = 0; X < W; X++) c1[((Y / S) | 0) * cw + ((X / S) | 0)] += x[Y * W + X];
+  for (var i = 0; i < nc; i++) c1[i] /= S * S;
+  conv(c1, c2, cw, ch, K);
+  return c2;
+}
+
+// pad the information grid with free (unobserved) cells so the blur has room at the borders
+function padGrid(cg, m) {
+  var cw = cg.cw + 2 * m, ch = cg.ch + 2 * m, n = cw * ch;
+  var y = new Float32Array(n), cb = new Float32Array(n), cr = new Float32Array(n), mask = new Uint8Array(n), init = new Float32Array(n);
+  for (var j = 0; j < ch; j++) for (var i = 0; i < cw; i++) {
+    var si = clamp(i - m, 0, cg.cw - 1), sj = clamp(j - m, 0, cg.ch - 1), s = sj * cg.cw + si, d = j * cw + i;
+    init[d] = cg.y[s]; cb[d] = cg.cb[s]; cr[d] = cg.cr[s];
+    if (i >= m && i < m + cg.cw && j >= m && j < m + cg.ch) { y[d] = cg.y[s]; mask[d] = cg.mask[s]; }
+  }
+  // fill unobserved inner cells (partial mosaic) for init
+  return { cw: cw, ch: ch, y: y, cb: cb, cr: cr, mask: mask, init: init, m: m };
+}
+
+// ---------- blur identification by discrepancy sweep ----------
+// Restore with progressively larger assumed blur. While the assumed blur is <= the real blur the result can still
+// reproduce the photo (residual stays at the noise level); beyond it, it cannot. The knee marks the real blur.
+function cropForSweep(cg, maxN) {
+  if (cg.cw * cg.ch <= maxN) return cg;
+  var s = Math.sqrt(maxN / (cg.cw * cg.ch)), w = Math.max(16, Math.floor(cg.cw * s)), h = Math.max(16, Math.floor(cg.ch * s));
+  w = Math.min(w, cg.cw); h = Math.min(h, cg.ch);
+  var x0 = (cg.cw - w) >> 1, y0 = (cg.ch - h) >> 1, n = w * h, o = { cw: w, ch: h, y: new Float32Array(n), cb: new Float32Array(n), cr: new Float32Array(n), mask: new Uint8Array(n) };
+  for (var j = 0; j < h; j++) for (var i = 0; i < w; i++) { var a = (j + y0) * cg.cw + i + x0, b = j * w + i; o.y[b] = cg.y[a]; o.mask[b] = cg.mask[a]; }
+  return o;
+}
+function sweepResidual(cg, psf, lam, iters) {
+  var K = makeKernel(psf), m = Math.max(1, K.r), pg = padGrid(cg, m);
+  var x = restoreTV({ cw: pg.cw, ch: pg.ch, S: 1, y: pg.y, init: pg.init, mask: pg.mask, K: K, lam: lam, iters: iters });
+  var f = forward(x, pg.cw, pg.ch, 1, K), se = 0, n = 0;
+  for (var i = 0; i < f.length; i++) if (pg.mask[i]) { var d = f[i] - pg.y[i]; se += d * d; n++; }
+  return Math.sqrt(se / Math.max(1, n));
+}
+function knee(vals, rs, thr) {
+  for (var i = 1; i < rs.length; i++) if (rs[i] > thr) {
+    var t = (thr - rs[i - 1]) / Math.max(1e-9, rs[i] - rs[i - 1]);
+    return vals[i - 1] + clamp(t, 0, 1) * (vals[i] - vals[i - 1]);
+  }
+  return vals[vals.length - 1];
+}
+// the true blur is usually a dip in the residual just before it climbs: prefer that dip if there is one
+function kneeMin(vals, rs, thr) {
+  var k = knee(vals, rs, thr), best = -1, depth = 0;
+  for (var i = 1; i < rs.length - 1; i++) {
+    if (vals[i] > k || vals[i] < 0.55 * k) continue;
+    if (rs[i] <= rs[i - 1] && rs[i] <= rs[i + 1]) {
+      var d = Math.min(rs[i - 1], rs[i + 1]) - rs[i];
+      if (d > 0.02 * rs[i] && d >= depth * 0.5) { best = i; depth = Math.max(depth, d); }
+    }
+  }
+  if (best < 0) return 0.93 * k;
+  var a = rs[best - 1], b = rs[best], c = rs[best + 1], den = a - 2 * b + c, off = den > 1e-12 ? clamp(0.5 * (a - c) / den, -0.5, 0.5) : 0;
+  return vals[best] + off * (vals[best + 1] - vals[best]);
+}
+function sweepBlur(cg0, noise, edge, onP) {
+  var cg = cropForSweep(cg0, 6000), it = 90, vals = [];
+  for (var v = 0; v < cg.y.length; v++) if (cg.mask[v]) vals.push(cg.y[v]);
+  var C = Math.max(0.05, pct(vals, 0.97) - pct(vals, 0.03)), lam = 0.006 * C;
+  var r0 = sweepResidual(cg, { type: 'gauss', sigma: 0 }, lam, it);
+  var thr = Math.max(5.5 * r0, r0 + 1.5 / 255);
+  var sig = [], rg = [], k;
+  for (k = 0; k <= 16; k++) {
+    var s = k * 0.25; sig.push(s);
+    rg.push(k === 0 ? r0 : sweepResidual(cg, { type: 'gauss', sigma: s }, lam, it));
+    if (onP) onP(k / 40);
+    if (rg[k] > 2.2 * thr) break;
+  }
+  var sg = kneeMin(sig, rg, thr);
+  var out = { type: 'gauss', sigma: sg, L: 0, theta: 0, r0: r0, thr: thr, curve: { sigma: sig, r: rg } };
+  if (cg0.mosaic) return out;
+  // motion family along the edge-derived direction (and +-15 deg)
+  var th0 = edge && edge.type === 'motion' ? edge.theta : 0, thetas = [th0, th0 + 15, th0 - 15];
+  if (!(edge && edge.type === 'motion')) thetas = [0, 90, 20, 160];
+  var bestM = null;
+  for (var a = 0; a < thetas.length; a++) {
+    var th = (thetas[a] + 180) % 180, Ls = [], rm = [];
+    for (k = 0; k <= 20; k++) {
+      var L = k; Ls.push(L);
+      rm.push(k === 0 ? r0 : sweepResidual(cg, { type: 'motion', sigma: 0.3, L: L, theta: th }, lam, it));
+      if (rm[k] > 2.2 * thr) break;
+    }
+    var Lk = kneeMin(Ls, rm, thr);
+    if (!bestM || Lk > bestM.L) bestM = { L: Lk, theta: th, curve: { L: Ls, r: rm } };
+    if (onP) onP((17 + (a + 1) * 6) / 40);
+  }
+  var vG = sg * sg, vM = 0.09 + bestM.L * bestM.L / 12;
+  if (bestM.L >= 2.5 && vM > 2.3 * vG + 0.15) { out.type = 'motion'; out.L = bestM.L; out.theta = bestM.theta; out.sigma = 0.3; out.curveM = bestM.curve; }
+  return out;
+}
+
+// ---------- resolution limit ----------
+function mtf(psf, f, along) {
+  var m = Math.exp(-2 * Math.PI * Math.PI * psf.sigma * psf.sigma * f * f) * Math.abs(sinc(f));
+  var L = psf.type === 'motion' ? psf.L : 0;
+  if (L > 0) {
+    var a = L * f * (along ? 1 : 0);
+    var e = a <= 0.6 ? sinc(a) : 1 / (Math.PI * a);
+    m *= Math.min(1, e);
+  }
+  return m;
+}
+function cutoff(psf, thr, along) {
+  var fc = 0.5;
+  for (var f = 0.005; f <= 0.5; f += 0.005) if (mtf(psf, f, along) < thr) { fc = f - 0.005; break; }
+  return Math.max(fc, 0.02);
+}
+function detailLimit(psf, sigN, C) {
+  var thrA = clamp(4 * sigN / Math.max(C / 2, 0.02), 0.002, 0.9);
+  var after = { par: 1 / (2 * cutoff(psf, thrA, true)), perp: 1 / (2 * cutoff(psf, thrA, false)) };
+  var before = { par: 1 / (2 * cutoff(psf, 0.35, true)), perp: 1 / (2 * cutoff(psf, 0.35, false)) };
+  after.geo = Math.sqrt(after.par * after.perp); before.geo = Math.sqrt(before.par * before.perp);
+  return { after: after, before: before };
+}
+
+// ---------- text segmentation on the restored image ----------
+function otsu(v) {
+  var hist = new Float64Array(256), n = v.length, i;
+  for (i = 0; i < n; i++) hist[clamp(Math.round(v[i] * 255), 0, 255)]++;
+  var sum = 0; for (i = 0; i < 256; i++) sum += i * hist[i];
+  var sB = 0, wB = 0, best = 0, thr = 128;
+  for (i = 0; i < 256; i++) {
+    wB += hist[i]; if (!wB) continue; var wF = n - wB; if (!wF) break;
+    sB += i * hist[i]; var mB = sB / wB, mF = (sum - sB) / wF, b = wB * wF * (mB - mF) * (mB - mF);
+    if (b > best) { best = b; thr = i; }
+  }
+  return (thr + 0.5) / 255;
+}
+function segmentText(x, W, H, opt) {
+  var n = W * H, i, sorted = sortedCopy(x), q = function (t) { return sorted[clamp(Math.round(t * (n - 1)), 0, n - 1)]; };
+  var thrs = [otsu(x)];
+  for (var t = 0.1; t <= 0.9; t += 0.1) thrs.push(q(t));
+  // the background is the majority tone: if most of the area is light, the characters are dark
+  var autoPol = q(0.5) > 0.5 * (q(0.02) + q(0.98)) ? -1 : 1;
+  var pols = opt.polarity === 'dark' ? [-1] : opt.polarity === 'light' ? [1] : [autoPol];
+  var best = null;
+  // 1) find the text line (polarity, threshold, band) from connected components
+  for (var pi = 0; pi < pols.length; pi++) for (var ti = 0; ti < thrs.length; ti++) {
+    var pol = pols[pi], thr = thrs[ti], B = new Uint8Array(n), cnt = 0;
+    for (i = 0; i < n; i++) { B[i] = pol < 0 ? (x[i] < thr ? 1 : 0) : (x[i] > thr ? 1 : 0); cnt += B[i]; }
+    if (cnt < 0.02 * n || cnt > 0.7 * n) continue;
+    var comps = components(B, W, H);
+    if (!comps.length) continue;
+    var hs = comps.map(function (b) { return b.y1 - b.y0 + 1; }), hm = median(hs), cv = 0;
+    hs.forEach(function (v) { cv += (v - hm) * (v - hm); }); cv = Math.sqrt(cv / hs.length) / hm;
+    var score = Math.min(comps.length, 10) * (1 - Math.min(cv, 0.9)) * (comps.length >= 2 ? 1 : 0.5) * (hm / H > 0.25 ? 1 : 0.6);
+    if (ti === 0) score *= 1.05;
+    if (!best || score > best.score) best = { score: score, comps: comps, pol: pol, thr: thr, B: B };
+  }
+  if (!best) return { boxes: [], pol: -1, ink: 0, bg: 1 };
+  pol = best.pol;
+  var y0b = Math.round(median(best.comps.map(function (c) { return c.y0; }))), y1b = Math.round(median(best.comps.map(function (c) { return c.y1; })));
+  var Hm = y1b - y0b + 1;
+  var inkSum = 0, inkN = 0, bgSum = 0, bgN = 0;
+  for (i = 0; i < n; i++) { if (best.B[i]) { inkSum += x[i]; inkN++; } else { bgSum += x[i]; bgN++; } }
+  var ink = inkN ? inkSum / inkN : 0, bg = bgN ? bgSum / bgN : 1;
+  // 2) soft column-ink profile inside the band
+  var den = Math.max(0.05, Math.abs(bg - ink)), col = new Float64Array(W), outer = new Float64Array(W);
+  var soft = function (v) { return clamp(pol < 0 ? (bg - v) / den : (v - bg) / den, 0, 1); };
+  for (var X = 0; X < W; X++) {
+    var sIn = 0, sOut = 0, nOut = 0;
+    for (var Y = y0b; Y <= y1b; Y++) sIn += soft(x[Y * W + X]);
+    col[X] = sIn / Hm;
+    var m = Math.max(2, Math.round(0.25 * Hm));
+    for (Y = Math.max(0, y0b - m); Y < y0b; Y++) { sOut += soft(x[Y * W + X]); nOut++; }
+    for (Y = y1b + 1; Y <= Math.min(H - 1, y1b + m); Y++) { sOut += soft(x[Y * W + X]); nOut++; }
+    outer[X] = nOut ? sOut / nOut : 0;
+  }
+  var segs = [], st = -1, tau = 0.1;
+  for (X = 0; X <= W; X++) {
+    var on = X < W && col[X] >= tau;
+    if (on && st < 0) st = X;
+    if (!on && st >= 0) { segs.push({ x0: st, x1: X - 1 }); st = -1; }
+  }
+  segs.forEach(function (g) { var a = 0, o = 0; for (var k = g.x0; k <= g.x1; k++) { a += col[k]; o += outer[k]; } g.ink = a; g.w = g.x1 - g.x0 + 1; g.outer = o / g.w; });
+  var medInk = median(segs.map(function (g) { return g.ink; }));
+  segs = segs.filter(function (g) {
+    if (g.ink < 0.15 * medInk) return false;                 // specks, bolts
+    if (g.outer > 0.45 && g.w < 0.35 * Hm) return false;     // plate frame / border
+    var edge = g.x0 <= 1 || g.x1 >= W - 2;
+    if (edge && (g.w < 0.35 * Hm || g.outer > 0.3)) return false; // cut off by the selection edge, or frame
+    return true;
+  });
+  var iso = segs.filter(function (g) { return g.w >= 0.3 * Hm && g.w <= 0.95 * Hm; }).map(function (g) { return g.w; });
+  var Wt = iso.length ? median(iso) : 0.6 * Hm, gaps = [];
+  for (var gi = 1; gi < segs.length; gi++) gaps.push(segs[gi].x0 - segs[gi - 1].x1 - 1);
+  var gt = clamp(gaps.length ? median(gaps) : 0.12 * Hm, 0.05 * Hm, 0.4 * Hm);
+  segs.forEach(function (g) { g.k0 = (g.w > 1.0 * Hm || g.w > 1.6 * Wt) ? Math.max(1, Math.round((g.w + gt) / (Wt + gt))) : 1; });
+  return { segs: segs, col: col, Hm: Hm, Wt: Wt, gt: gt, pol: pol, ink: ink, bg: bg, thr: best.thr, band: [y0b, y1b] };
+}
+// split a segment into k character boxes at the deepest ink minima near equal spacing
+function cutSeg(g, k, col, band) {
+  if (k <= 1) return [{ x0: g.x0, x1: g.x1, y0: band[0], y1: band[1] }];
+  var cuts = [g.x0 - 1];
+  for (var j = 1; j < k; j++) {
+    var e = g.x0 + Math.round(g.w * j / k), bst = e, bv = Infinity, sp = Math.max(1, Math.round(0.25 * g.w / k));
+    for (var c = Math.max(cuts[j - 1] + 2, e - sp); c <= Math.min(g.x1 - 1, e + sp); c++) if (col[c] < bv) { bv = col[c]; bst = c; }
+    cuts.push(bst);
+  }
+  cuts.push(g.x1);
+  var out = [];
+  for (j = 0; j < k; j++) if (cuts[j + 1] > cuts[j]) out.push({ x0: cuts[j] + 1, x1: cuts[j + 1], y0: band[0], y1: band[1] });
+  return out;
+}
+
+function splitEvenCols(col, W, k, y0, y1) {
+  var mx = 0, x0 = 0, x1 = W - 1; for (var i = 0; i < W; i++) mx = Math.max(mx, col[i]);
+  while (x0 < W - 1 && col[x0] < 0.08 * mx) x0++;
+  while (x1 > x0 && col[x1] < 0.08 * mx) x1--;
+  var out = [], wd = (x1 - x0 + 1) / k;
+  for (i = 0; i < k; i++) out.push({ x0: Math.round(x0 + i * wd), x1: Math.round(x0 + (i + 1) * wd) - 1, y0: y0, y1: y1, even: true });
+  return out;
+}
+function components(B, W, H) {
+  var lab = new Int32Array(W * H), comps = [], stack = [];
+  for (var s = 0; s < W * H; s++) {
+    if (!B[s] || lab[s]) continue;
+    var c = { x0: W, x1: -1, y0: H, y1: -1, a: 0 }, id = comps.length + 1;
+    lab[s] = id; stack.push(s);
+    while (stack.length) {
+      var p = stack.pop(), px = p % W, py = (p / W) | 0;
+      c.a++; if (px < c.x0) c.x0 = px; if (px > c.x1) c.x1 = px; if (py < c.y0) c.y0 = py; if (py > c.y1) c.y1 = py;
+      if (px > 0 && B[p - 1] && !lab[p - 1]) { lab[p - 1] = id; stack.push(p - 1); }
+      if (px < W - 1 && B[p + 1] && !lab[p + 1]) { lab[p + 1] = id; stack.push(p + 1); }
+      if (py > 0 && B[p - W] && !lab[p - W]) { lab[p - W] = id; stack.push(p - W); }
+      if (py < H - 1 && B[p + W] && !lab[p + W]) { lab[p + W] = id; stack.push(p + W); }
+    }
+    comps.push(c);
+  }
+  comps.forEach(function (c) { c.w = c.x1 - c.x0 + 1; c.h = c.y1 - c.y0 + 1; c.cy = (c.y0 + c.y1) / 2; c.fill = c.a / (c.w * c.h); });
+  var cand = comps.filter(function (c) {
+    if (c.x0 === 0 && c.x1 === W - 1) return false;           // spans the whole width: frame, bar or background
+    if (c.w > 0.5 * W && c.fill < 0.3) return false;          // hollow frame
+    return c.h >= 0.2 * H && c.fill >= 0.08 && c.w < 3.5 * c.h && c.a >= 6;
+  });
+  if (!cand.length) return [];
+  var hmax = Math.max.apply(null, cand.map(function (c) { return c.h; }));
+  var big = cand.filter(function (c) { return c.h >= 0.55 * hmax; });
+  var Hm = median(big.map(function (c) { return c.h; })), Cy = median(big.map(function (c) { return c.cy; }));
+  var line = cand.filter(function (c) { return c.h >= 0.6 * Hm && c.h <= 1.35 * Hm && Math.abs(c.cy - Cy) < 0.35 * Hm; });
+  line.sort(function (a, b) { return a.x0 - b.x0; });
+  var merged = [];
+  line.forEach(function (c) {
+    var last = merged[merged.length - 1];
+    if (last && c.x0 <= last.x1 - 0.3 * Math.min(c.w, last.w)) {
+      last.x0 = Math.min(last.x0, c.x0); last.x1 = Math.max(last.x1, c.x1); last.y0 = Math.min(last.y0, c.y0); last.y1 = Math.max(last.y1, c.y1);
+      last.w = last.x1 - last.x0 + 1; last.h = last.y1 - last.y0 + 1;
+    } else merged.push(Object.assign({}, c));
+  });
+  var out = [];
+  merged.forEach(function (c) {
+    var k = Math.round(c.w / (0.68 * Hm));
+    if (c.w > 1.15 * Hm && k >= 2) {
+      var col = new Float64Array(c.w);
+      for (var y = c.y0; y <= c.y1; y++) for (var x = c.x0; x <= c.x1; x++) col[x - c.x0] += B[y * W + x];
+      var cuts = [c.x0 - 1];
+      for (var j = 1; j < k; j++) {
+        var e = Math.round(c.w * j / k), bst = e, bv = Infinity, sp = Math.round(0.22 * c.w / k);
+        for (var t = Math.max(1, e - sp); t <= Math.min(c.w - 2, e + sp); t++) if (col[t] < bv) { bv = col[t]; bst = t; }
+        cuts.push(c.x0 + bst);
+      }
+      cuts.push(c.x1);
+      for (j = 0; j < k; j++) out.push({ x0: cuts[j] + 1, x1: cuts[j + 1], y0: c.y0, y1: c.y1 });
+    } else out.push({ x0: c.x0, x1: c.x1, y0: c.y0, y1: c.y1 });
+  });
+  return out;
+}
+function splitEven(B, W, H, k) {
+  var rows = new Float64Array(H), cols = new Float64Array(W), i;
+  for (var y = 0; y < H; y++) for (var x = 0; x < W; x++) if (B[y * W + x]) { rows[y]++; cols[x]++; }
+  var rmax = Math.max.apply(null, rows), cmax = Math.max.apply(null, cols);
+  var y0 = 0, y1 = H - 1, x0 = 0, x1 = W - 1;
+  while (y0 < H - 1 && rows[y0] < 0.15 * rmax) y0++;
+  while (y1 > y0 && rows[y1] < 0.15 * rmax) y1--;
+  while (x0 < W - 1 && cols[x0] < 0.05 * cmax) x0++;
+  while (x1 > x0 && cols[x1] < 0.05 * cmax) x1--;
+  var out = [], wd = (x1 - x0 + 1) / k;
+  for (i = 0; i < k; i++) out.push({ x0: Math.round(x0 + i * wd), x1: Math.round(x0 + (i + 1) * wd) - 1, y0: y0, y1: y1, even: true });
+  return out;
+}
+
+// ---------- forward-model character matching ----------
+// glyph: {ch, v (variant), cov Float32Array gw*gh, gw, gh, ws}
+function satOf(g) {
+  var gw = g.gw, gh = g.gh, S = new Float64Array((gw + 1) * (gh + 1));
+  for (var y = 1; y <= gh; y++) { var run = 0; for (var x = 1; x <= gw; x++) { run += g.cov[(y - 1) * gw + x - 1]; S[y * (gw + 1) + x] = S[(y - 1) * (gw + 1) + x] + run; } }
+  g.sat = S; return S;
+}
+function satAt(g, u, v) {
+  u = clamp(u, 0, g.gw); v = clamp(v, 0, g.gh);
+  var x0 = Math.min(Math.floor(u), g.gw - 1), y0 = Math.min(Math.floor(v), g.gh - 1), fx = u - x0, fy = v - y0, W1 = g.gw + 1, S = g.sat;
+  var a = S[y0 * W1 + x0], b = S[y0 * W1 + x0 + 1], c = S[(y0 + 1) * W1 + x0], d = S[(y0 + 1) * W1 + x0 + 1];
+  return (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy;
+}
+// exact area coverage of glyph g placed with height H, width scale ws, centred at (cx,cy) in patch coords
+function renderArea(g, out, PW, PH, cx, cy, Hc, ws) {
+  var Wg = Hc * g.gw / g.gh * ws, du = g.gw / Wg, dv = g.gh / Hc, left = cx - Wg / 2, top = cy - Hc / 2, norm = 1 / (du * dv);
+  for (var j = 0; j < PH; j++) {
+    var v0 = (j - top) * dv, v1 = v0 + dv;
+    if (v1 <= 0 || v0 >= g.gh) { for (var i0 = 0; i0 < PW; i0++) out[j * PW + i0] = 0; continue; }
+    for (var i = 0; i < PW; i++) {
+      var u0 = (i - left) * du, u1 = u0 + du;
+      if (u1 <= 0 || u0 >= g.gw) { out[j * PW + i] = 0; continue; }
+      out[j * PW + i] = (satAt(g, u1, v1) - satAt(g, u0, v1) - satAt(g, u1, v0) + satAt(g, u0, v0)) * norm;
+    }
+  }
+}
+// supersampled render with rotation, stroke weight and aspect perturbation (used for simulation)
+function renderSS(g, out, PW, PH, cx, cy, Hc, ws, rot, gam) {
+  var Wg = Hc * g.gw / g.gh * ws, ca = Math.cos(rot), sa = Math.sin(rot), SSN = 4;
+  for (var j = 0; j < PH; j++) for (var i = 0; i < PW; i++) {
+    var acc = 0;
+    for (var b = 0; b < SSN; b++) for (var a = 0; a < SSN; a++) {
+      var X = i + (a + 0.5) / SSN - cx, Y = j + (b + 0.5) / SSN - cy;
+      var xr = ca * X + sa * Y, yr = -sa * X + ca * Y;
+      var u = (xr + Wg / 2) / Wg * g.gw - 0.5, v = (yr + Hc / 2) / Hc * g.gh - 0.5;
+      if (u < -1 || v < -1 || u > g.gw || v > g.gh) continue;
+      var x0 = Math.floor(u), y0 = Math.floor(v), fx = u - x0, fy = v - y0;
+      var p00 = gpx(g, x0, y0), p10 = gpx(g, x0 + 1, y0), p01 = gpx(g, x0, y0 + 1), p11 = gpx(g, x0 + 1, y0 + 1);
+      var val = (p00 * (1 - fx) + p10 * fx) * (1 - fy) + (p01 * (1 - fx) + p11 * fx) * fy;
+      acc += gam === 1 ? val : Math.pow(val, gam);
+    }
+    out[j * PW + i] = Math.max(out[j * PW + i], acc / (SSN * SSN));
+  }
+}
+function gpx(g, x, y) { return x < 0 || y < 0 || x >= g.gw || y >= g.gh ? 0 : g.cov[y * g.gw + x]; }
+
+var PH_STEPS = [-2 / 3, -1 / 3, 0, 1 / 3, 2 / 3];
+function buildBank(glyphs, variants, chars, Hc, K) {
+  var maxAsp = 0;
+  glyphs.forEach(function (g) { maxAsp = Math.max(maxAsp, g.gw / g.gh); });
+  var r = K.ident ? 0 : K.r;
+  var SC = [0.88, 1.0, 1.13], Hmx = Hc * SC[2];
+  var hx = Math.ceil(0.5 * Hmx * Math.min(maxAsp, 1.1) + r + 1.5), hy = Math.ceil(0.5 * Hmx + r + 1.5);
+  var PW = 2 * hx + 1, PH = 2 * hy + 1, np = PW * PH;
+  var list = [], tmp = new Float32Array(np), tmp2 = new Float32Array(np);
+  var byKey = {}; glyphs.forEach(function (g) { if (!g.sat) satOf(g); byKey[g.ch + '|' + g.f] = g; });
+  for (var c = 0; c < chars.length; c++) for (var vi = 0; vi < variants.length; vi++) {
+    var g = byKey[chars[c] + '|' + variants[vi].f]; if (!g) continue;
+    for (var sc = 0; sc < SC.length; sc++) for (var a = 0; a < 5; a++) for (var b = 0; b < 5; b++) {
+      renderArea(g, tmp, PW, PH, hx + 0.5 + PH_STEPS[a], hy + 0.5 + PH_STEPS[b], Hc * SC[sc], variants[vi].ws);
+      conv(tmp, tmp2, PW, PH, K);
+      list.push({ c: c, v: vi, a: a, b: b, t: Float32Array.from(tmp2), tw: Hc * SC[sc] * g.gw / g.gh * variants[vi].ws });
+    }
+  }
+  return { PW: PW, PH: PH, hx: hx, hy: hy, list: list, chars: chars, Hc: Hc };
+}
+function extractPatch(y, cw, ch, cx, cy, bank) {
+  var ix = Math.floor(cx), iy = Math.floor(cy), ox = ix - bank.hx, oy = iy - bank.hy, PW = bank.PW, PH = bank.PH;
+  var p = new Float32Array(PW * PH), m = new Uint8Array(PW * PH);
+  for (var j = 0; j < PH; j++) for (var i = 0; i < PW; i++) {
+    var X = ox + i, Y = oy + j;
+    if (X >= 0 && Y >= 0 && X < cw && Y < ch) { p[j * PW + i] = y[Y * cw + X]; m[j * PW + i] = 1; }
+  }
+  return { p: p, m: m, dx: cx - ix - 0.5, dy: cy - iy - 0.5, ox: ox, oy: oy };
+}
+// returns per-character log-likelihoods
+var WPRIOR = 0;
+function scoreGlyph(patch, colLo, colHi, bank, pol, s2, a0, wObs, sw) {
+  var PW = bank.PW, PH = bank.PH, p = patch.p, m = patch.m, idx = [];
+  for (var j = 0; j < PH; j++) for (var i = Math.max(0, colLo); i <= Math.min(PW - 1, colHi); i++) if (m[j * PW + i]) idx.push(j * PW + i);
+  var n = idx.length, Sy = 0, Syy = 0, k;
+  for (k = 0; k < n; k++) { var v = p[idx[k]]; Sy += v; Syy += v * v; }
+  var cyy = Syy - Sy * Sy / n;
+  var nc = bank.chars.length, best = new Float64Array(nc).fill(-Infinity), sums = new Float64Array(nc), cnt = new Float64Array(nc);
+  var lls = [];
+  // allowed phases: within 0.55 px of the estimated offset
+  for (var q = 0; q < bank.list.length; q++) {
+    var T = bank.list[q];
+    if (Math.abs(PH_STEPS[T.a] - patch.dx) > 0.55 || Math.abs(PH_STEPS[T.b] - patch.dy) > 0.55) continue;
+    var t = T.t, St = 0, Stt = 0, Sty = 0;
+    for (k = 0; k < n; k++) { var ii = idx[k], tv = t[ii]; St += tv; Stt += tv * tv; Sty += tv * p[ii]; }
+    var ct = Stt - St * St / n, cty = Sty - St * Sy / n, ssd;
+    if (ct < 1e-9) ssd = cyy; else {
+      var a = cty / ct;
+      if (a * pol <= 0) ssd = cyy; else {
+        ssd = Math.max(0, cyy - cty * cty / ct);
+        var lr = Math.log(Math.abs(a) / Math.max(a0, 0.02));
+        ssd += s2 * (lr * lr) / (0.6 * 0.6);
+      }
+    }
+    var ll = -ssd / (2 * s2);
+    if (WPRIOR > 0 && wObs > 0) { var z = (T.tw - wObs) / sw; ll -= 0.5 * z * z * WPRIOR * n * a0 * a0 / s2; }
+    lls.push([T.c, ll]);
+  }
+  // marginalise over font variant and sub-pixel phase (log-mean-exp)
+  for (k = 0; k < lls.length; k++) if (lls[k][1] > best[lls[k][0]]) best[lls[k][0]] = lls[k][1];
+  for (k = 0; k < lls.length; k++) { var c = lls[k][0]; sums[c] += Math.exp(lls[k][1] - best[c]); cnt[c]++; }
+  var out = new Float64Array(nc);
+  for (c = 0; c < nc; c++) out[c] = cnt[c] ? best[c] + Math.log(sums[c] / cnt[c]) : -1e9;
+  var bl = -Infinity; for (c = 0; c < nc; c++) bl = Math.max(bl, best[c]);
+  out.fit = cyy > 0 ? 1 - (-bl * 2 * s2) / cyy : 0; // share of the patch's variation explained by the best character
+  return out;
+}
+// classify the character centred near (cx,cy) on grid y; searches small horizontal shifts to absorb segmentation error
+function classifyAt(y, cw, ch, mask, cx, cy, wb, bank, pol, s2, a0, gap, smax) {
+  var nc = bank.chars.length, comb = new Float64Array(nc).fill(-Infinity), fit = -Infinity;
+  for (var sh = -smax; sh <= smax; sh++) {
+    var patch = extractPatch(y, cw, ch, cx + sh, cy, bank);
+    if (mask) for (var t = 0; t < patch.m.length; t++) { var X = patch.ox + (t % bank.PW), Y = patch.oy + ((t / bank.PW) | 0); if (X < 0 || Y < 0 || X >= cw || Y >= ch || !mask[Y * cw + X]) patch.m[t] = 0; }
+    var halfW = wb / 2 + gap / 2, pcx = bank.hx + 0.5 + patch.dx;
+    var ll = scoreGlyph(patch, Math.floor(pcx - halfW), Math.ceil(pcx + halfW), bank, pol, s2, a0);
+    for (var c = 0; c < nc; c++) if (ll[c] > comb[c]) comb[c] = ll[c];
+    if (ll.fit > fit) fit = ll.fit;
+  }
+  comb.fit = fit;
+  return comb;
+}
+function shiftRange(Hc) { return Math.max(1, Math.round(0.12 * Hc)); }
+
+function softmax(ll, T) {
+  var mx = -Infinity, i; for (i = 0; i < ll.length; i++) mx = Math.max(mx, ll[i] / T);
+  var s = 0, o = new Float64Array(ll.length);
+  for (i = 0; i < ll.length; i++) { o[i] = Math.exp(ll[i] / T - mx); s += o[i]; }
+  for (i = 0; i < ll.length; i++) o[i] /= s;
+  return o;
+}
+function ranked(prob, chars, k) {
+  var a = []; for (var i = 0; i < prob.length; i++) a.push({ ch: chars[i], p: prob[i] });
+  a.sort(function (x, y) { return y.p - x.p; });
+  return a.slice(0, k);
+}
+
+// Simulation: render random characters with this image's measured degradation and see how often they are read correctly.
+function simulate(o) {
+  var r = rng(o.seed || 12345), bank = o.bank, chars = bank.chars, PW = bank.PW, PH = bank.PH, np = PW * PH;
+  var byKey = {}; o.glyphs.forEach(function (g) { byKey[g.ch + '|' + g.f] = g; });
+  var fonts = []; o.glyphs.forEach(function (g) { if (fonts.indexOf(g.f) < 0) fonts.push(g.f); });
+  var kernels = [];
+  for (var kk = 0; kk < 6; kk++) {
+    var j = kk === 0 ? 0 : 1;
+    kernels.push(makeKernel({ type: o.psf.type, sigma: o.psf.sigma * (1 + j * (r() - 0.5) * 0.3), L: o.psf.L * (1 + j * (r() - 0.5) * 0.3), theta: o.psf.theta + j * (r() - 0.5) * 10 }));
+  }
+  var trials = o.trials, nc = chars.length, ok1 = 0, ok3 = 0, conf = {}, recs = [];
+  var Hc = bank.Hc, gap = o.gap, smax = shiftRange(Hc);
+  var WW = PW + 2 * smax + 6, HH = PH, nW = WW * HH, cov = new Float32Array(nW), bl = new Float32Array(nW), img = new Float32Array(nW);
+  for (var t = 0; t < trials; t++) {
+    var ci = t % nc, f = fonts[(r() * fonts.length) | 0], g = byKey[chars[ci] + '|' + f] || byKey[chars[ci] + '|' + fonts[0]];
+    var ws = 0.72 + r() * 0.36, rot = (r() - 0.5) * 0.11, gam = 0.6 + r() * 1.0, hj = Hc * (0.88 + r() * 0.24);
+    var cx = WW / 2 + (r() - 0.5), cy = HH / 2 + (r() - 0.5);
+    cov.fill(0);
+    renderSS(g, cov, WW, HH, cx, cy, hj, ws, rot, gam);
+    var Wc = hj * g.gw / g.gh * ws;
+    for (var side = -1; side <= 1; side += 2) {
+      var ng = byKey[chars[(r() * nc) | 0] + '|' + f]; if (!ng) continue;
+      var nWd = hj * ng.gw / ng.gh * ws;
+      renderSS(ng, cov, WW, HH, cx + side * (Wc / 2 + gap + nWd / 2), cy, hj, ws, rot, gam);
+    }
+    conv(cov, bl, WW, HH, kernels[(r() * kernels.length) | 0]);
+    for (var i = 0; i < nW; i++) { var val = o.bg + o.pol * o.a0 * bl[i] + o.sigN * gaussRand(r); img[i] = clamp(Math.round(val * 255) / 255, 0, 1); }
+    // where segmentation would put the centre (with realistic error)
+    var ecx = cx + gaussRand(r) * Math.max(0.3, 0.08 * Hc), ecy = cy + gaussRand(r) * 0.25;
+    var wObs = Wc * (1 + 0.12 * gaussRand(r));
+    var ll = classifyAt(img, WW, HH, null, ecx, ecy, wObs, bank, o.pol, o.s2, o.a0, gap, smax);
+    recs.push({ ll: ll, truth: ci });
+    var pr = softmax(ll, 1), rk = ranked(pr, chars, 3);
+    if (rk[0].ch === chars[ci]) ok1++; else { var key = chars[ci] + '→' + rk[0].ch; conf[key] = (conf[key] || 0) + 1; }
+    if (rk.some(function (z) { return z.ch === chars[ci]; })) ok3++;
+    if (o.onProgress && t % 16 === 15) o.onProgress(t + 1, trials);
+  }
+  // calibrate temperature so stated probabilities match simulated hit-rates
+  var bestT = 1, bestL = -Infinity;
+  for (var T = 0.3; T <= 60; T *= 1.12) {
+    var L = 0; for (i = 0; i < recs.length; i++) { var pp = softmax(recs[i].ll, T); L += Math.log(Math.max(pp[recs[i].truth], 1e-12)); }
+    if (L > bestL) { bestL = L; bestT = T; }
+  }
+  var confs = Object.keys(conf).map(function (k) { return { pair: k, n: conf[k] }; }).sort(function (a, b) { return b.n - a.n; }).slice(0, 4);
+  return { acc: ok1 / trials, acc3: ok3 / trials, T: bestT, confusions: confs, trials: trials };
+}
+
+// ---------- full pipeline ----------
+function analyze(img, opts, post) {
+  var w = img.w, h = img.h, ycc = toYCC(img.data, w, h);
+  var grid = null;
+  if (opts.mode !== 'blur') grid = detectMosaic(ycc.Y, w, h);
+  var cg = buildCoarse(ycc, w, h, grid);
+  var noise = cg.mosaic ? Math.max(0.0015, 1.3 * cg.jitter / Math.sqrt(cg.npix)) : estNoise(cg.y, cg.cw, cg.ch);
+  var edge = estBlur(cg.y, cg.cw, cg.ch), blur;
+  if (!cg.mosaic && edge.clean >= 25 && edge.cleanFrac >= 0.55) {
+    // broad shapes with clean, isolated edges: the edge-profile measurement is the accurate one
+    blur = { type: edge.type, sigma: edge.sigma, L: edge.L, theta: edge.theta, method: 'edges' };
+  } else {
+    // thin strokes (text) crowd the edges: find the blur by the discrepancy sweep instead
+    blur = sweepBlur(cg, noise, edge, post ? function (f) { post({ type: 'progress', stage: 'Measuring the blur', f: f }); } : null);
+    blur.method = 'sweep';
+  }
+  blur.edge = edge;
+  return { grid: grid, mosaic: cg.mosaic, cell: cg.cell, noise: noise, blur: blur, cw: cg.cw, ch: cg.ch };
+}
+
+function run(img, opts, post) {
+  var w = img.w, h = img.h, t0 = Date.now();
+  var ycc = toYCC(img.data, w, h);
+  var grid = null;
+  if (opts.mode === 'pixel') {
+    grid = opts.block > 1 ? (opts.grid && Math.abs(opts.grid.px - opts.block) < 0.6 ? opts.grid : { px: opts.block, py: opts.block, x0: opts.grid ? opts.grid.x0 : 0, y0: opts.grid ? opts.grid.y0 : 0 }) : opts.grid;
+  } else if (opts.mode === 'auto') grid = opts.grid || null;
+  var cg = buildCoarse(ycc, w, h, grid);
+  var psf = { type: opts.L > 0.5 ? 'motion' : 'gauss', sigma: opts.sigma || 0, L: opts.L || 0, theta: opts.theta || 0 };
+  var K = makeKernel(psf);
+  var sigN = Math.max(opts.noise || 0.004, 0.002);
+  // output scale
+  var S = opts.scale;
+  if (!S) {
+    if (cg.mosaic) S = Math.max(Math.round(cg.cell), Math.round(360 / Math.max(cg.cw, cg.ch)));
+    else S = Math.round(clamp(480 / Math.max(cg.cw, cg.ch), 1, 4));
+  }
+  var m = Math.max(1, K.r);
+  var pg = padGrid(cg, m);
+  while (S > 1 && pg.cw * pg.ch * S * S > 360000) S--;
+  var N = pg.cw * pg.ch * S * S, costPer = N * 26 + pg.cw * pg.ch * ((K.sep ? 2 * K.sep.length : K.taps.length) * 2 + 6);
+  var iters = Math.round(clamp(9e8 / costPer, 50, 320));
+  var cvals = []; for (var ci = 0; ci < cg.y.length; ci++) if (cg.mask[ci]) cvals.push(cg.y[ci]);
+  var C0 = Math.max(0.05, pct(cvals, 0.97) - pct(cvals, 0.03));
+  var lam = 0.006 * C0 * (opts.strength || 1) * (cg.mosaic ? 0.2 : 1);
+  post({ type: 'progress', stage: 'Restoring', f: 0.02 });
+  var x = restoreTV({ cw: pg.cw, ch: pg.ch, S: S, y: pg.y, init: pg.init, mask: pg.mask, K: K, lam: lam, iters: iters,
+    onIter: function (i, n) { post({ type: 'progress', stage: 'Restoring', f: 0.02 + 0.45 * i / n }); } });
+  // consistency: re-apply the blur model to the result and compare with the original samples
+  var fw = forward(x, pg.cw, pg.ch, S, K), se = 0, mx = 0, nn = 0;
+  for (var i = 0; i < fw.length; i++) if (pg.mask[i]) { var d = fw[i] - pg.y[i]; se += d * d; mx = Math.max(mx, Math.abs(d)); nn++; }
+  var rms = Math.sqrt(se / Math.max(nn, 1));
+  // stability: re-run with perturbed blur estimates and fresh noise
+  var runs = [], rr = rng(99), nRuns = opts.quick ? 2 : 3;
+  for (var k = 0; k < nRuns; k++) {
+    var f = [0.85, 1.15, 1.0, 0.92][k % 4], fl = [0.88, 1.12, 1.0, 1.05][k % 4];
+    var ps = { type: psf.type, sigma: psf.sigma * f + (psf.sigma < 0.2 && !cg.mosaic && k === 1 ? 0.25 : 0), L: psf.L * fl, theta: psf.theta + [4, -4, 0, 2][k % 4] };
+    var Kp = makeKernel(ps);
+    if (Kp.r > m) Kp = { r: m, ident: false, sep: null, taps: Kp.taps.filter(function (t) { return Math.abs(t.dx) <= m && Math.abs(t.dy) <= m; }) };
+    var yp = Float32Array.from(pg.y);
+    for (i = 0; i < yp.length; i++) if (pg.mask[i]) yp[i] += sigN * gaussRand(rr);
+    runs.push(restoreTV({ cw: pg.cw, ch: pg.ch, S: S, y: yp, mask: pg.mask, K: Kp, lam: lam, iters: Math.round(iters * 0.35), x0: x,
+      onIter: function (i2, n2) { post({ type: 'progress', stage: 'Checking stability', f: 0.47 + 0.25 * (k + i2 / n2) / nRuns }); } }));
+  }
+  var W = pg.cw * S, H = pg.ch * S, Nx = W * H, sd = new Float32Array(Nx);
+  for (i = 0; i < Nx; i++) { var mu = x[i], s2 = 0; for (k = 0; k < runs.length; k++) { var e = runs[k][i] - mu; s2 += e * e; } sd[i] = Math.sqrt(s2 / runs.length); }
+  // crop to the observed area
+  var ox = m * S, oy = m * S, Wo = cg.cw * S, Ho = cg.ch * S;
+  var Yo = new Float32Array(Wo * Ho), SDo = new Float32Array(Wo * Ho);
+  for (var yy = 0; yy < Ho; yy++) for (var xx = 0; xx < Wo; xx++) { Yo[yy * Wo + xx] = x[(yy + oy) * W + xx + ox]; SDo[yy * Wo + xx] = sd[(yy + oy) * W + xx + ox]; }
+  var cbu = upsampleBilinear(cg.cb, cg.cw, cg.ch, S), cru = upsampleBilinear(cg.cr, cg.cw, cg.ch, S);
+  var rgba = fromYCC(Yo, cbu, cru, Wo * Ho, opts.gray);
+  // contrast & reliability summary
+  var vals = []; for (i = 0; i < cg.y.length; i++) if (cg.mask[i]) vals.push(cg.y[i]);
+  var C = Math.max(0.03, pct(vals, 0.97) - pct(vals, 0.03));
+  var stable = 0; for (i = 0; i < SDo.length; i++) if (SDo[i] < 0.08 * C) stable++;
+  var lim = detailLimit(psf, sigN, C);
+  var res = {
+    type: 'result', W: Wo, H: Ho, S: S, rgba: rgba, sd: SDo, cell: cg.cell, mosaic: cg.mosaic, cw: cg.cw, ch: cg.ch,
+    coarseOrigin: { x: cg.ox, y: cg.oy, cx: cg.cellx || 1, cy: cg.celly || 1 },
+    psf: psf, noise: sigN, contrast: C, consistency: { rms: rms, max: mx, ratio: rms / sigN }, stable: stable / SDo.length,
+    limit: lim, iters: iters, ms: 0
+  };
+  // ---- text reading ----
+  if (opts.subject === 'text' && opts.glyphs && opts.glyphs.length) {
+    post({ type: 'progress', stage: 'Reading characters', f: 0.74 });
+    // effective noise = what the model cannot explain (sensor noise + compression damage), never less than the measured noise
+    res.text = readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, Math.max(sigN, rms), opts, post);
+  }
+  res.ms = Date.now() - t0;
+  if (opts.debug) res.Yo = Yo;
+  return res;
+}
+
+function processAll(img, o, post) {
+  var t0 = Date.now(), info = {};
+  if (o.auto) {
+    var a = analyze(img, { mode: 'auto' }, post);
+    info = { auto: true, mosaic: a.mosaic, grid: a.grid, cell: a.cell, noise: a.noise, type: a.mosaic ? 'pixel' : a.blur.type, sigma: a.blur.sigma, L: a.blur.L, theta: a.blur.theta, edges: a.blur.edge ? a.blur.edge.edges : 0 };
+  } else {
+    var ycc = toYCC(img.data, img.w, img.h), m = o.manual, grid = null;
+    if (m.type === 'pixel') { var d = detectMosaic(ycc.Y, img.w, img.h); grid = d && Math.abs(d.px - m.block) < 0.6 ? d : gridForBlock(ycc.Y, img.w, img.h, m.block); }
+    var cg = buildCoarse(ycc, img.w, img.h, grid);
+    var nz = cg.mosaic ? Math.max(0.0015, 1.3 * cg.jitter / Math.sqrt(cg.npix)) : estNoise(cg.y, cg.cw, cg.ch);
+    info = { auto: false, mosaic: !!grid, grid: grid, cell: cg.cell, noise: nz, type: m.type, sigma: m.type === 'motion' ? Math.min(m.sigma, 1) : m.type === 'pixel' ? m.sigma || 0 : m.sigma, L: m.type === 'motion' ? m.L : 0, theta: m.theta };
+  }
+  var res = run(img, { mode: info.mosaic ? 'pixel' : 'blur', grid: info.grid, block: info.grid ? info.grid.px : 0, sigma: info.sigma, L: info.L, theta: info.theta, noise: info.noise,
+    strength: o.strength, scale: o.scale, subject: o.subject, charset: o.charset, count: o.count, polarity: o.polarity, glyphs: o.glyphs, variants: o.variants, gray: o.gray }, post);
+  res.info = info; res.ms = Date.now() - t0;
+  return res;
+}
+
+function readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, sigN, opts, post) {
+  var seg = segmentText(Yo, Wo, Ho, { polarity: opts.polarity });
+  if (!seg.segs || !seg.segs.length) return { error: 'No characters found in the selected area. Try a tighter selection around the characters, or set the number of characters.' };
+  var Hc = seg.Hm / S;
+  var g = Math.max(1, Math.ceil(Hc / 22));
+  var y = pg.y, cw = pg.cw, ch = pg.ch, mask = pg.mask, Kc = K, psfc = psf, sN = sigN;
+  if (g > 1) {
+    var cw2 = Math.floor(cw / g), ch2 = Math.floor(ch / g), y2 = new Float32Array(cw2 * ch2), m2 = new Uint8Array(cw2 * ch2);
+    for (var j = 0; j < ch2; j++) for (var i = 0; i < cw2; i++) {
+      var s = 0, ok = 1;
+      for (var b = 0; b < g; b++) for (var a = 0; a < g; a++) { var q = (j * g + b) * cw + i * g + a; s += y[q]; ok &= mask[q]; }
+      y2[j * cw2 + i] = s / (g * g); m2[j * cw2 + i] = ok;
+    }
+    y = y2; cw = cw2; ch = ch2; mask = m2;
+    psfc = { type: psf.type, sigma: psf.sigma / g, L: psf.L / g, theta: psf.theta };
+    Kc = makeKernel(psfc); sN = sigN / g;
+  }
+  var HcA = Hc / g;
+  var chars = opts.charset === 'digits' ? '0123456789' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  var a0 = Math.abs(seg.ink - seg.bg), bg = seg.bg, pol = seg.pol;
+  var s2 = sN * sN + Math.pow(0.06 * a0, 2);
+  var bank = buildBank(opts.glyphs, opts.variants, chars, HcA, Kc);
+  var gap = clamp(seg.gt / S / g, 0.5, Math.max(0.6, 0.15 * HcA)); // spacing between letters (not word gaps)
+  post({ type: 'progress', stage: 'Reading characters', f: 0.78 });
+  var smax = shiftRange(HcA);
+  function classify(bx, sm) {
+    var cx = ((bx.x0 + bx.x1 + 1) / (2 * S) + m) / g, cy = ((bx.y0 + bx.y1 + 1) / (2 * S) + m) / g, wb = (bx.x1 - bx.x0 + 1) / S / g;
+    return classifyAt(y, cw, ch, mask, cx, cy, wb, bank, pol, s2, a0, gap, sm === undefined ? smax : sm);
+  }
+  var want = opts.count | 0, chosen = [];
+  if (want > 0) {
+    // the user told us how many characters there are: share them out across the blobs by width
+    var segs = seg.segs.slice(), tw = 0;
+    if (segs.length > want) { segs.sort(function (p1, p2) { return p2.ink - p1.ink; }); segs = segs.slice(0, want); segs.sort(function (p1, p2) { return p1.x0 - p2.x0; }); }
+    segs.forEach(function (sg) { tw += sg.w; });
+    var alloc = segs.map(function (sg) { return Math.max(1, Math.floor(want * sg.w / tw)); }), used = alloc.reduce(function (p1, p2) { return p1 + p2; }, 0);
+    while (used < want) { var bi = 0, bv = -1; segs.forEach(function (sg, i2) { var v = sg.w / (alloc[i2] + 1); if (v > bv) { bv = v; bi = i2; } }); alloc[bi]++; used++; }
+    while (used > want) { var bj = 0, bw = Infinity; segs.forEach(function (sg, i2) { var v = sg.w / alloc[i2]; if (alloc[i2] > 1 && v < bw) { bw = v; bj = i2; } }); alloc[bj]--; used--; }
+    segs.forEach(function (sg, i2) { cutSeg(sg, alloc[i2], seg.col, seg.band).forEach(function (bb) { chosen.push({ box: bb, ll: classify(bb) }); }); });
+  } else {
+    // pick, for each blob, the split into characters that the character shapes explain best
+    seg.segs.forEach(function (sg) {
+      var opt = [sg.k0];
+      if (sg.k0 > 1) opt.push(sg.k0 - 1);
+      if (sg.w > 0.75 * seg.Hm && sg.k0 < 4) opt.push(sg.k0 + 1);
+      var bestO = null;
+      opt.forEach(function (k) {
+        var bxs = cutSeg(sg, k, seg.col, seg.band), lls = bxs.map(function (bb) { return classify(bb, 0); }), mf = 0;
+        lls.forEach(function (l) { mf += Math.max(0, l.fit); }); mf /= Math.max(1, lls.length);
+        if (k === sg.k0) mf += 0.03;
+        if (!bestO || mf > bestO.mf) bestO = { mf: mf, bxs: bxs, lls: lls };
+      });
+      for (var z = 0; z < bestO.bxs.length; z++) if (bestO.lls[z].fit > (cg.mosaic ? 0.2 : 0.3)) chosen.push({ box: bestO.bxs[z], ll: classify(bestO.bxs[z]) });
+    });
+  }
+  if (!chosen.length) return { error: 'Found shapes in the selected area, but none look like letters or numbers. Try a tighter selection around the characters.' };
+  var sim = simulate({ bank: bank, glyphs: opts.glyphs, psf: psfc, sigN: sN, a0: a0, bg: bg, pol: pol, s2: s2, gap: gap,
+    trials: opts.trials || (chars.length > 10 ? 180 : 100), seed: 7,
+    onProgress: function (i3, n3) { post({ type: 'progress', stage: 'Testing reading accuracy', f: 0.82 + 0.16 * i3 / n3 }); } });
+  var out = chosen.map(function (c) { return { box: c.box, top: ranked(softmax(c.ll, sim.T), chars, 3), fit: c.ll.fit }; });
+  var pAll = 1; out.forEach(function (o) { pAll *= o.top[0].p; });
+  return { chars: out, Hc: Hc, HcPx: Hc * (cg.mosaic ? cg.cell : 1), pol: pol, sim: sim, pAll: pAll, gap: gap, analysisScale: g };
+}
+
+return { processAll: processAll, gridForBlock: gridForBlock, setW: function (v) { WPRIOR = v; }, periodScan: periodScan, periodCandidates: periodCandidates, gridFlatness: gridFlatness, sweepBlur: sweepBlur, sweepResidual: sweepResidual, toYCC: toYCC, detectMosaic: detectMosaic, buildCoarse: buildCoarse, estNoise: estNoise, estBlur: estBlur, edgeSamples: edgeSamples,
+  makeKernel: makeKernel, conv: conv, restoreTV: restoreTV, forward: forward, detailLimit: detailLimit, analyze: analyze, run: run,
+  segmentText: segmentText, buildBank: buildBank, simulate: simulate, CAL: CAL, median: median };
+})();
+if (typeof self !== 'undefined' && typeof window === 'undefined' && typeof importScripts === 'function') {
+  self.onmessage = function (e) {
+    var m = e.data;
+    try {
+      if (m.cmd === 'analyze') self.postMessage({ type: 'analysis', id: m.id, a: TSE.analyze(m.img, m.opts) });
+      else if (m.cmd === 'process') {
+        var r0 = TSE.processAll(m.img, m.opts, function (p) { p.id = m.id; self.postMessage(p); });
+        r0.id = m.id; self.postMessage(r0, [r0.rgba.buffer, r0.sd.buffer]);
+      }
+      else if (m.cmd === 'run') {
+        var r = TSE.run(m.img, m.opts, function (p) { p.id = m.id; self.postMessage(p); });
+        r.id = m.id; self.postMessage(r, [r.rgba.buffer, r.sd.buffer]);
+      }
+    } catch (err) { self.postMessage({ type: 'error', id: m.id, msg: String(err && err.stack || err) }); }
+  };
+}
+
+</script>
+<script>
+// Character templates rendered with the device's own fonts (main thread; needs a canvas).
+var TSG = {
+  fonts: [
+    "700 100px 'DIN Condensed','sans-serif-condensed','Roboto Condensed','Arial Narrow','Liberation Sans Narrow',Helvetica,Arial,sans-serif",
+    "700 100px Helvetica,Arial,Roboto,'Liberation Sans',sans-serif",
+    "400 100px Helvetica,Arial,Roboto,'Liberation Sans',sans-serif"
+  ],
+  variants: [{ f: 0, ws: 1.0 }, { f: 1, ws: 0.82 }, { f: 2, ws: 0.9 }],
+  cache: null,
+  render: function () {
+    if (this.cache) return this.cache;
+    var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', out = [];
+    var cv = document.createElement('canvas'); cv.width = 220; cv.height = 200;
+    var cx = cv.getContext('2d', { willReadFrequently: true });
+    for (var f = 0; f < this.fonts.length; f++) for (var i = 0; i < chars.length; i++) {
+      cx.clearRect(0, 0, cv.width, cv.height);
+      cx.fillStyle = '#000'; cx.font = this.fonts[f]; cx.textBaseline = 'alphabetic';
+      cx.fillText(chars[i], 50, 150);
+      var d = cx.getImageData(0, 0, cv.width, cv.height).data, x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+      for (var y = 0; y < cv.height; y++) for (var x = 0; x < cv.width; x++) if (d[(y * cv.width + x) * 4 + 3] > 8) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      if (x1 < 0) continue;
+      var gw = x1 - x0 + 1, gh = y1 - y0 + 1, cov = new Float32Array(gw * gh);
+      for (y = 0; y < gh; y++) for (x = 0; x < gw; x++) cov[y * gw + x] = d[((y + y0) * cv.width + x + x0) * 4 + 3] / 255;
+      out.push({ ch: chars[i], f: f, gw: gw, gh: gh, cov: cov });
+    }
+    this.cache = out;
+    return out;
+  }
+};
+
+</script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const cv = $('cv'), cx = cv.getContext('2d');
+const S = window.TrueSharpState = { src: null, iw: 0, ih: 0, sc: 1, ox: 0, oy: 0, sel: null, mode: 'select', subj: 'text', btype: 'motion', manual: false, busy: false, last: null, note: '' };
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('ts_' + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem('ts_' + k, JSON.stringify(v)); } catch (e) {} }
+};
+const pct = v => Math.round(v * 100) + '%';
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// ---------------- viewer ----------------
+function sizeCanvas() {
+  const r = cv.getBoundingClientRect(), d = window.devicePixelRatio || 1;
+  if (!r.width) return;
+  const fresh = !cv.width || Math.abs(cv.width - r.width * d) > 2;
+  cv.width = Math.round(r.width * d); cv.height = Math.round(r.height * d);
+  if (fresh && S.src && S.needFit) { S.needFit = false; fit(); } else draw();
+}
+const ro = new ResizeObserver(sizeCanvas); ro.observe(cv);
+function fit() {
+  if (!S.src) return;
+  const r = cv.getBoundingClientRect();
+  if (!r.width) { S.needFit = true; return; }
+  S.sc = Math.min(r.width / S.iw, r.height / S.ih); S.ox = (r.width - S.iw * S.sc) / 2; S.oy = (r.height - S.ih * S.sc) / 2; draw();
+}
+function draw() {
+  const d = window.devicePixelRatio || 1, r = cv.getBoundingClientRect();
+  cx.setTransform(d, 0, 0, d, 0, 0); cx.fillStyle = '#03362f'; cx.fillRect(0, 0, r.width, r.height);
+  if (!S.src) return;
+  cx.imageSmoothingEnabled = S.sc < 3;
+  cx.drawImage(S.src, S.ox, S.oy, S.iw * S.sc, S.ih * S.sc);
+  if (S.sel) {
+    const x = S.ox + S.sel.x * S.sc, y = S.oy + S.sel.y * S.sc, w = S.sel.w * S.sc, h = S.sel.h * S.sc;
+    cx.fillStyle = 'rgba(0,24,20,.58)';
+    cx.beginPath(); cx.rect(0, 0, r.width, r.height); cx.rect(x, y, w, h); cx.fill('evenodd');
+    cx.strokeStyle = '#e6f5c8'; cx.lineWidth = 2; cx.strokeRect(x, y, w, h);
+  }
+}
+function toImg(px, py) { return { x: (px - S.ox) / S.sc, y: (py - S.oy) / S.sc }; }
+function zoomAt(f, px, py) { const p = toImg(px, py); S.sc = Math.min(Math.max(S.sc * f, 0.02), 80); S.ox = px - p.x * S.sc; S.oy = py - p.y * S.sc; draw(); }
+const ptrs = new Map(); let drag = null, pinch = null, prevSel = null;
+function local(e) { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
+cv.addEventListener('pointerdown', e => {
+  if (!S.src) return;
+  cv.setPointerCapture(e.pointerId); const p = local(e); ptrs.set(e.pointerId, p);
+  if (ptrs.size === 2) {
+    if (drag && drag.kind === 'sel') S.sel = prevSel;
+    drag = null; const [a, b] = [...ptrs.values()];
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), c: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } }; draw(); return;
+  }
+  if (ptrs.size > 2) return;
+  if (S.mode === 'select') { prevSel = S.sel; const q = toImg(p.x, p.y); drag = { kind: 'sel', x0: q.x, y0: q.y }; }
+  else drag = { kind: 'pan', x: p.x, y: p.y };
+});
+cv.addEventListener('pointermove', e => {
+  if (!ptrs.has(e.pointerId)) return;
+  const p = local(e); ptrs.set(e.pointerId, p);
+  if (pinch && ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()], d = Math.hypot(a.x - b.x, a.y - b.y), c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    S.ox += c.x - pinch.c.x; S.oy += c.y - pinch.c.y; zoomAt(d / Math.max(pinch.d, 1), c.x, c.y); pinch = { d, c }; return;
+  }
+  if (!drag) return;
+  if (drag.kind === 'pan') { S.ox += p.x - drag.x; S.oy += p.y - drag.y; drag.x = p.x; drag.y = p.y; draw(); }
+  else {
+    const q = toImg(p.x, p.y);
+    const x0 = Math.max(0, Math.min(drag.x0, q.x)), y0 = Math.max(0, Math.min(drag.y0, q.y));
+    const x1 = Math.min(S.iw, Math.max(drag.x0, q.x)), y1 = Math.min(S.ih, Math.max(drag.y0, q.y));
+    S.sel = { x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0) }; draw();
+  }
+});
+function endPtr(e) {
+  ptrs.delete(e.pointerId);
+  if (ptrs.size < 2) pinch = null;
+  if (ptrs.size === 0 && drag) { if (drag.kind === 'sel') finishSel(); drag = null; }
+}
+cv.addEventListener('pointerup', endPtr); cv.addEventListener('pointercancel', endPtr);
+cv.addEventListener('wheel', e => { if (!S.src) return; e.preventDefault(); const p = local(e); zoomAt(Math.exp(-e.deltaY * 0.0015), p.x, p.y); }, { passive: false });
+function finishSel() {
+  if (S.sel) {
+    const x = Math.floor(S.sel.x), y = Math.floor(S.sel.y);
+    S.sel = { x, y, w: Math.min(S.iw - x, Math.ceil(S.sel.x + S.sel.w) - x), h: Math.min(S.ih - y, Math.ceil(S.sel.y + S.sel.h) - y) };
+    if (S.sel.w < 6 || S.sel.h < 6) S.sel = prevSel; // a tap or tiny drag keeps the previous area
+  }
+  draw(); updHint();
+}
+function setMode(m) { S.mode = m; $('mSel').setAttribute('aria-pressed', m === 'select'); $('mMove').setAttribute('aria-pressed', m === 'move'); cv.style.cursor = m === 'select' ? 'crosshair' : 'grab'; }
+$('mSel').onclick = () => setMode('select'); $('mMove').onclick = () => setMode('move');
+$('zIn').onclick = () => { const r = cv.getBoundingClientRect(); zoomAt(1.6, r.width / 2, r.height / 2); };
+$('zOut').onclick = () => { const r = cv.getBoundingClientRect(); zoomAt(1 / 1.6, r.width / 2, r.height / 2); };
+$('zFit').onclick = fit;
+$('clrSel').onclick = () => { S.sel = null; draw(); updHint(); };
+
+function updHint(extra) {
+  if (extra !== undefined) S.note = extra;
+  const h = $('hint'); if (!S.src) return;
+  let t = '';
+  if (!S.sel) t = S.subj === 'face' ? 'Drag a box around just the face, ear to ear. Pinch or tap + to zoom in first if it is small.' : S.subj === 'text' ? 'Drag a box around the characters, with a small margin. Pinch or tap + to zoom in first if they are small.' : 'Drag over the part you want sharpened, or press Sharpen for the whole image.';
+  else {
+    t = 'Area ' + S.sel.w + ' × ' + S.sel.h + ' px. ';
+    if (S.sel.w * S.sel.h > 1.5e6) t += 'That is a large area and will be slow. Selecting just the part you need gives faster, better results.';
+    else if (S.subj === 'text' && S.sel.h < 10) t += 'Very small: expect low reading accuracy.';
+    else t += 'Ready. Press Sharpen.';
+  }
+  if (!S.sel && S.iw * S.ih > 1.5e6 && S.subj !== 'other') t += ' (Whole image: ' + S.iw + ' × ' + S.ih + ' px.)';
+  h.textContent = (S.note ? S.note + ' ' : '') + t;
+}
+
+// ---------------- loading ----------------
+function setImage(source, w, h, note) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  c.getContext('2d', { willReadFrequently: true }).drawImage(source, 0, 0, w, h);
+  S.src = c; S.iw = w; S.ih = h; S.sel = null; S.needFit = true;
+  const vw = cv.parentElement.getBoundingClientRect().width || 360;
+  cv.style.height = Math.round(Math.min(window.innerHeight * 0.62, 560, Math.max(260, vw * h / w + 40))) + 'px';
+  showVideo(false);
+  $('empty').hidden = true; $('tools').hidden = false; $('hint').hidden = false; $('go').disabled = false;
+  requestAnimationFrame(() => { sizeCanvas(); fit(); });
+  updHint(note || '');
+}
+function msg(t) { $('hint').hidden = false; $('hint').textContent = t; }
+function loadFile(f) {
+  if (!f) return;
+  if (f.type && f.type.startsWith('video/')) return loadVideo(f);
+  const url = URL.createObjectURL(f), im = new Image();
+  im.onload = () => { setImage(im, im.naturalWidth, im.naturalHeight); URL.revokeObjectURL(url); };
+  im.onerror = () => { URL.revokeObjectURL(url); msg('That file could not be opened as an image. Try a JPEG or PNG, or a screenshot of it.'); };
+  im.src = url;
+}
+$('openBtn').onclick = () => $('file').click();
+$('newImg').onclick = () => $('file').click();
+$('file').onchange = e => { loadFile(e.target.files[0]); e.target.value = ''; };
+const view = $('view');
+view.addEventListener('dragover', e => e.preventDefault());
+view.addEventListener('drop', e => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); });
+document.addEventListener('paste', e => {
+  const it = [...((e.clipboardData && e.clipboardData.items) || [])].find(i => i.type.startsWith('image/'));
+  if (it) loadFile(it.getAsFile());
+});
+
+// video frames
+const vid = $('vid');
+function showVideo(on) {
+  vid.style.display = on ? 'block' : 'none';
+  $('vidbox').style.display = on ? 'flex' : 'none';
+  cv.style.display = on ? 'none' : 'block';
+  if (on) { $('empty').hidden = true; $('tools').hidden = true; msg('Scrub to the clearest frame, where the plate or face is sharpest and largest, then tap Use this frame.'); }
+}
+function loadVideo(f) {
+  if (vid.src) URL.revokeObjectURL(vid.src);
+  vid.src = URL.createObjectURL(f); showVideo(true);
+  vid.onloadedmetadata = () => { $('vSeek').max = Math.max(1, Math.round(vid.duration * 30)); $('vSeek').value = 0; vid.currentTime = 0.05; };
+  vid.onerror = () => { showVideo(false); $('empty').hidden = !!S.src; msg('This video format could not be played here. Try exporting an MP4, or take a screenshot of the frame.'); };
+}
+$('vSeek').oninput = () => { vid.currentTime = $('vSeek').value / 30; };
+function stepF(d) { const v = Math.min(+$('vSeek').max, Math.max(0, +$('vSeek').value + d)); $('vSeek').value = v; vid.currentTime = v / 30; }
+$('fPrev').onclick = () => stepF(-1); $('fNext').onclick = () => stepF(1);
+$('useFrame').onclick = () => { if (vid.videoWidth) setImage(vid, vid.videoWidth, vid.videoHeight, 'Frame at ' + vid.currentTime.toFixed(2) + ' s.'); };
+
+// sample: a synthetic plate with known motion blur
+$('sampleBtn').onclick = () => {
+  const W = 360, H = 220, F = 4, hi = document.createElement('canvas'); hi.width = W * F; hi.height = H * F;
+  const g = hi.getContext('2d'), gr = g.createLinearGradient(0, 0, 0, H * F);
+  gr.addColorStop(0, '#6a737c'); gr.addColorStop(1, '#30363b'); g.fillStyle = gr; g.fillRect(0, 0, W * F, H * F);
+  g.fillStyle = '#1f2428'; g.fillRect(0, 150 * F, W * F, 70 * F);
+  const pw = 124 * F, ph = 38 * F, px = (W * F - pw) / 2, py = 96 * F;
+  g.fillStyle = '#f1f2ee'; g.fillRect(px, py, pw, ph);
+  g.strokeStyle = '#18285a'; g.lineWidth = 1.5 * F; g.strokeRect(px + 2.5 * F, py + 2.5 * F, pw - 5 * F, ph - 5 * F);
+  g.fillStyle = '#18285a'; g.font = '700 ' + (23 * F) + "px 'DIN Condensed','Roboto Condensed','Arial Narrow',Arial,sans-serif";
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('2KD 7MX', W * F / 2, py + ph / 2 + 1 * F);
+  const lo = document.createElement('canvas'); lo.width = W; lo.height = H;
+  const l = lo.getContext('2d', { willReadFrequently: true }); l.imageSmoothingQuality = 'high'; l.drawImage(hi, 0, 0, W, H);
+  const id = l.getImageData(0, 0, W, H), K = TSE.makeKernel({ type: 'motion', L: 5, theta: 0, sigma: 0.5 });
+  const a = new Float32Array(W * H), b = new Float32Array(W * H); let seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  for (let ch = 0; ch < 3; ch++) {
+    for (let i = 0; i < W * H; i++) a[i] = id.data[i * 4 + ch];
+    TSE.conv(a, b, W, H, K);
+    for (let i = 0; i < W * H; i++) id.data[i * 4 + ch] = b[i];
+  }
+  for (let i = 0; i < W * H; i++) { const n = (rnd() + rnd() + rnd() - 1.5) * 3.2; for (let ch = 0; ch < 3; ch++) id.data[i * 4 + ch] = id.data[i * 4 + ch] + n; }
+  l.putImageData(id, 0, 0);
+  setImage(lo, W, H, 'Sample image (synthetic): the plate says 2KD 7MX, smeared by 5 px of motion blur.');
+  S.sel = { x: 110, y: 92, w: 140, h: 46 }; setPill('subj', 'text'); S.subj = 'text'; $('textOpts').hidden = false; $('cnt').value = '6';
+  draw(); updHint();
+};
+
+// ---------------- settings ----------------
+function pills(id, cb) {
+  const g = $(id);
+  g.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; setPill(id, b.dataset.v); cb(b.dataset.v); });
+}
+function setPill(id, v) { $(id).querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.v === v))); }
+pills('subj', v => { S.subj = v; store.set('subj', v); $('textOpts').hidden = v !== 'text'; updHint(); });
+pills('btype', v => { S.btype = v; showMan(); manualChanged(); });
+function showMan() {
+  const t = S.btype;
+  $('rL').hidden = t !== 'motion'; $('rT').hidden = t !== 'motion'; $('rS').hidden = t === 'pixel'; $('rB').hidden = t !== 'pixel';
+  $('oL').textContent = (+$('iL').value).toFixed(1); $('oT').textContent = $('iT').value + '°'; $('oS').textContent = (+$('iS').value).toFixed(2); $('oB').textContent = $('iB').value;
+}
+function manualChanged() { S.manual = true; $('blurDet').innerHTML = 'Using your settings: <b>' + esc(describe({ type: S.btype, L: +$('iL').value, theta: +$('iT').value, sigma: +$('iS').value, cell: +$('iB').value, mosaic: S.btype === 'pixel' })) + '</b>.'; }
+['iL', 'iT', 'iS', 'iB'].forEach(k => $(k).addEventListener('input', () => { showMan(); manualChanged(); }));
+$('manBtn').onclick = () => { const open = $('man').hidden; $('man').hidden = !open; $('manBtn').setAttribute('aria-expanded', String(open)); showMan(); };
+$('autoBtn').onclick = () => { S.manual = false; $('man').hidden = true; $('manBtn').setAttribute('aria-expanded', 'false'); $('blurDet').textContent = 'Measured automatically from your image when you press Sharpen.'; };
+['cnt', 'cset', 'pol', 'str', 'scl'].forEach(k => { const v = store.get(k, null); if (v !== null) $(k).value = v; $(k).addEventListener('change', () => store.set(k, $(k).value)); });
+S.subj = store.get('subj', 'text'); setPill('subj', S.subj); $('textOpts').hidden = S.subj !== 'text';
+showMan();
+
+function describe(i) {
+  if (i.mosaic || i.type === 'pixel') return 'pixelated in ' + (+(i.cell || 0)).toFixed(i.cell % 1 ? 1 : 0) + ' px blocks';
+  if (i.type === 'motion') return 'motion blur ' + (+i.L).toFixed(1) + ' px long, direction ' + Math.round(i.theta) + '°';
+  return (i.sigma < 0.3 ? 'almost no blur' : 'out-of-focus blur, spread ' + (+i.sigma).toFixed(2) + ' px');
+}
+
+// ---------------- processing ----------------
+let worker = null, job = null, jobId = 0;
+function makeWorker() {
+  try {
+    const url = URL.createObjectURL(new Blob([$('engine').textContent], { type: 'text/javascript' }));
+    worker = new Worker(url);
+    worker.onmessage = e => {
+      const m = e.data; if (!job || m.id !== job.id) return;
+      if (m.type === 'progress') progress(m);
+      else if (m.type === 'error') { const j = job; job = null; j.rej(new Error(m.msg)); }
+      else if (m.type === 'result') { const j = job; job = null; j.res(m); }
+    };
+    worker.onerror = e => { e.preventDefault && e.preventDefault(); worker = null; if (job) { const j = job; job = null; j.fallback(); } };
+  } catch (e) { worker = null; }
+}
+makeWorker();
+function processImg(img, opts) {
+  return new Promise((res, rej) => {
+    const id = ++jobId;
+    const local = () => setTimeout(() => { try { res(TSE.processAll(img, opts, p => progress(p))); } catch (e) { rej(e); } }, 30);
+    job = { id, res, rej, fallback: local };
+    if (worker) { try { worker.postMessage({ cmd: 'process', id, img, opts }); } catch (e) { worker = null; local(); } }
+    else local();
+  });
+}
+let autoRun = true;
+function progress(p) {
+  const f = p.stage === 'Measuring the blur' ? p.f * 0.35 : (autoRun ? 0.35 + p.f * 0.65 : p.f);
+  $('progBar').style.width = Math.round(Math.min(1, f) * 100) + '%';
+  $('stage').textContent = p.stage + '…';
+}
+$('go').onclick = async () => {
+  if (!S.src || S.busy) return;
+  const sel = S.sel || { x: 0, y: 0, w: S.iw, h: S.ih };
+  const crop = S.src.getContext('2d', { willReadFrequently: true }).getImageData(sel.x, sel.y, sel.w, sel.h);
+  const img = { w: sel.w, h: sel.h, data: new Uint8ClampedArray(crop.data) };
+  const opts = {
+    auto: !S.manual, manual: { type: S.btype, L: +$('iL').value, theta: +$('iT').value, sigma: S.btype === 'motion' ? Math.min(+$('iS').value, 1) : +$('iS').value, block: +$('iB').value },
+    strength: +$('str').value, scale: +$('scl').value, subject: S.subj, charset: $('cset').value, count: +$('cnt').value, polarity: $('pol').value
+  };
+  if (S.subj === 'text') { opts.glyphs = TSG.render(); opts.variants = TSG.variants; }
+  autoRun = opts.auto; S.runSubj = S.subj;
+  S.busy = true; $('go').disabled = true; $('go').textContent = 'Working…'; $('progBox').hidden = false; $('progBar').style.width = '2%'; $('stage').textContent = 'Starting…';
+  try {
+    const r = await processImg(img, opts);
+    render(r, crop, sel);
+  } catch (e) {
+    $('stage').textContent = 'Something went wrong: ' + (e && e.message ? e.message.split('\n')[0] : e);
+    S.busy = false; $('go').disabled = false; $('go').textContent = 'Sharpen'; return;
+  }
+  S.busy = false; $('go').disabled = false; $('go').textContent = 'Sharpen again'; $('progBox').hidden = true;
+};
+
+// ---------------- results ----------------
+function render(r, crop, sel) {
+  S.last = { r, crop, sel };
+  const info = r.info, cellx = r.coarseOrigin.cx, celly = r.coarseOrigin.cy;
+  if (!S.manual) {
+    $('blurDet').innerHTML = 'Measured: <b>' + esc(describe(Object.assign({}, info, { cell: r.cell }))) + '</b>' + (info.type === 'motion' && info.sigma > 0.4 ? ', plus ' + info.sigma.toFixed(2) + ' px softness' : '') + '. Noise and compression about ' + (r.noise * 255).toFixed(1) + ' grey levels.';
+    if (info.mosaic) { $('iB').value = Math.round(r.cell); S.btype = 'pixel'; }
+    else if (info.type === 'motion') { $('iL').value = info.L.toFixed(1); $('iT').value = Math.round(info.theta); $('iS').value = Math.min(1, info.sigma).toFixed(2); S.btype = 'motion'; }
+    else { $('iS').value = info.sigma.toFixed(2); S.btype = 'focus'; }
+    setPill('btype', S.btype); showMan();
+  }
+  // before: the same footprint as the restored grid, scaled to the same size
+  const cb = document.createElement('canvas'); cb.width = crop.width; cb.height = crop.height; cb.getContext('2d').putImageData(crop, 0, 0);
+  const big = document.createElement('canvas'); big.width = r.W; big.height = r.H;
+  const bg = big.getContext('2d'), fx = r.W / (r.cw * cellx), fy = r.H / (r.ch * celly);
+  bg.imageSmoothingEnabled = !r.mosaic; bg.imageSmoothingQuality = 'high';
+  bg.fillStyle = '#000'; bg.fillRect(0, 0, r.W, r.H);
+  bg.drawImage(cb, -r.coarseOrigin.x * fx, -r.coarseOrigin.y * fy, crop.width * fx, crop.height * fy);
+  $('imB').src = big.toDataURL('image/png');
+  const ca = document.createElement('canvas'); ca.width = r.W; ca.height = r.H;
+  ca.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.rgba), r.W, r.H), 0, 0);
+  $('imA').src = ca.toDataURL('image/png'); S.afterCanvas = ca;
+  $('capA').textContent = 'Sharpened, enlarged ' + r.S + '×' + (r.mosaic ? ' (one ' + Math.round(r.cell) + ' px block = ' + r.S + ' px)' : '');
+  const ov = $('ovl'); ov.width = r.W; ov.height = r.H;
+  $('tBox').hidden = !(r.text && r.text.chars);
+  drawOverlay();
+  $('verdict').innerHTML = verdictHTML(r, sel);
+  $('mets').innerHTML = metricsHTML(r, sel);
+  $('res').hidden = false; $('saveNote').hidden = true;
+  $('res').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function drawOverlay() {
+  if (!S.last) return;
+  const r = S.last.r, ov = $('ovl'), g = ov.getContext('2d');
+  g.clearRect(0, 0, ov.width, ov.height);
+  if ($('tRel').getAttribute('aria-pressed') === 'true') {
+    const id = g.createImageData(r.W, r.H), thr = 0.08 * r.contrast;
+    for (let i = 0; i < r.W * r.H; i++) {
+      const v = r.sd[i] / thr; if (v <= 1) continue;
+      const a = Math.min(1, (v - 1) / 2);
+      id.data[i * 4] = 255; id.data[i * 4 + 1] = 111; id.data[i * 4 + 2] = 89; id.data[i * 4 + 3] = Math.round(70 + 150 * a);
+    }
+    g.putImageData(id, 0, 0);
+  }
+  if (r.text && r.text.chars && $('tBox').getAttribute('aria-pressed') === 'true') {
+    g.lineWidth = Math.max(1, r.W / 300);
+    r.text.chars.forEach(c => {
+      const p = c.top[0].p;
+      g.strokeStyle = p >= 0.9 ? '#2fd38f' : p >= 0.6 ? '#f2b705' : '#ff6f59';
+      g.strokeRect(c.box.x0 + 0.5, c.box.y0 + 0.5, c.box.x1 - c.box.x0, c.box.y1 - c.box.y0);
+    });
+  }
+}
+function toggle(id) { const b = $(id); b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')); drawOverlay(); }
+$('tRel').onclick = () => toggle('tRel'); $('tBox').onclick = () => toggle('tBox');
+// Android app: native save to Pictures/TrueSharp, share sheet, and images/videos shared into the app
+const AB = window.TrueSharpAndroid || null;
+const fname = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return 'TrueSharp-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.png'; };
+const pngB64 = () => S.afterCanvas.toDataURL('image/png').split(',')[1];
+if (AB) {
+  $('saveBtn').textContent = 'Save to Pictures';
+  try { if (AB.canShare()) $('shareBtn').hidden = false; } catch (e) {}
+  $('shareBtn').onclick = () => { if (S.afterCanvas) AB.shareImage(pngB64(), fname()); };
+}
+window.TrueSharpOpenUrl = async (url, mime, name) => {
+  try {
+    msg('Opening…');
+    const b = await (await fetch(url)).blob();
+    loadFile(new File([b], name || 'shared', { type: mime || b.type }));
+  } catch (e) { msg('Could not open the shared file.'); }
+};
+// in the Claude artifact viewer files are saved through its downloads capability; elsewhere a normal download link
+let dl = null;
+try { if (window.claude && typeof window.claude.use === 'function') window.claude.use('downloads').then(d => { dl = d; }, () => {}); } catch (e) {}
+$('saveBtn').onclick = async () => {
+  const note = $('saveNote');
+  if (AB) { if (S.afterCanvas) { note.textContent = AB.saveImage(pngB64(), fname()); note.hidden = false; } return; }
+  if (dl && S.afterCanvas) {
+    try {
+      const blob = await new Promise(res => S.afterCanvas.toBlob(res, 'image/png'));
+      await dl.save({ filename: 'sharpened.png', data: blob });
+      return;
+    } catch (e) {
+      const c = e && e.code;
+      if (c === 'declined' || c === 'rate_limited') return;
+      note.textContent = c === 'host_unavailable' ? 'This app can\'t save files. Press and hold the sharpened image to save it, or open this page in a browser.' : 'Saving isn\'t available here. Press and hold the sharpened image to save it.';
+      note.hidden = false; return;
+    }
+  }
+  const a = document.createElement('a'); a.href = $('imA').src; a.download = 'sharpened.png';
+  document.body.appendChild(a); try { a.click(); } catch (e) {} a.remove(); note.hidden = false;
+};
+
+const LEVELS = [{ n: 'Detect', t: 4 }, { n: 'Observe', t: 10 }, { n: 'Recognise', t: 20 }, { n: 'Identify', t: 40 }];
+function lvl(e) { let k = -1; LEVELS.forEach((l, i) => { if (e >= l.t) k = i; }); return k; }
+function detailPx(r, which) { const d = r.limit[which].geo; return d * (r.mosaic ? r.cell : 1); }
+
+function verdictHTML(r, sel) {
+  const t = r.text;
+  if (S.runSubj === 'face') {
+    const faceW = Math.min(sel.w, sel.h * 0.85), dA = Math.max(1, detailPx(r, 'after')), dB = Math.max(1, detailPx(r, 'before'));
+    const eA = faceW / dA, eB = Math.min(eA, faceW / dB), kA = lvl(eA), kB = lvl(eB);
+    const name = kA < 0 ? 'below detection level' : LEVELS[kA].n.toLowerCase() + ' level';
+    return '<h2>Face detail: ' + name + '</h2>' +
+      '<div class="dori">' + LEVELS.map((l, i) => '<div class="' + (i === kA ? 'on' : i === kB && kB !== kA ? 'was' : '') + '">' + l.n + '<br>' + l.t + '+ px</div>').join('') + '</div>' +
+      '<p class="lead">About <b class="k">' + Math.round(eA) + '</b> pixels of real detail across the face after sharpening' + (eB < eA - 0.5 ? ' (was about ' + Math.round(eB) + ')' : '') + '. Recognising someone you know needs about 20; identifying a stranger needs about 40 (IEC 62676-4).</p>' +
+      (kA < 3 ? '<p class="warn">This is not enough detail to identify a stranger. Facial features at this level can look like anyone. Don\'t use this result to name a person.</p>' : '') +
+      '<p class="note">Based on your selection being the face from ear to ear (' + Math.round(faceW) + ' px wide).</p>';
+  }
+  if (t) {
+    if (t.error || !t.chars) return '<h2>Sharpened</h2><p class="warn">' + esc(t.error || 'No characters were read.') + '</p>';
+    // a character can't be more certain than the self-test says characters at this quality are
+    const n = t.chars.length, acc = t.sim.acc, capP = c => Math.min(c.top[0].p, acc);
+    const pAll = t.chars.reduce((m, c) => m * capP(c), 1);
+    const chips = t.chars.map(c => {
+      const p = capP(c), alt = c.top.slice(1).filter(a => a.p >= 0.03).map(a => esc(a.ch) + ' ' + pct(a.p)).join(' · ');
+      return '<div class="ch ' + (p >= 0.9 ? 'hi' : p < 0.6 ? 'low' : '') + '"><b>' + esc(c.top[0].ch) + '</b><span class="p">' + pct(p) + '</span><div class="alt">' + (alt || '&nbsp;') + '</div></div>';
+    }).join('');
+    const conf = t.sim.confusions.filter(c => c.n >= 2).map(c => esc(c.pair)).join(', ');
+    let h = '<h2>Most likely reading</h2><div class="plate" aria-label="Characters with confidence">' + chips + '</div>' +
+      '<p class="lead">Chance every character is right: <b class="k">' + pct(pAll) + '</b>. At this blur and character size, the self-test read <b>' + pct(acc) + '</b> of ' + t.sim.trials + ' test characters correctly' +
+      (t.sim.acc3 > acc + 0.02 ? ', and had the right one in its top three ' + pct(t.sim.acc3) + ' of the time' : '') + '.</p>';
+    if (conf) h += '<p class="note">Most often mixed up at this quality (actual → read as): ' + conf + '.</p>';
+    if (acc < 0.6) h += '<p class="warn">This is beyond what can be read reliably. Treat the characters as guesses, and check the alternatives under each one.</p>';
+    else if (pAll < 0.5) h += '<p class="note">Check the coral characters: the alternatives shown under them are real possibilities.</p>';
+    if (+$('cnt').value === 0) h += '<p class="note">Counted ' + n + ' characters automatically. If the boxes don\'t line up with the characters, set the number of characters and sharpen again.</p>';
+    return h;
+  }
+  const dA = detailPx(r, 'after'), dB = detailPx(r, 'before');
+  return '<h2>Sharpened</h2><p class="lead">Finest reliable detail is now about <b class="k">' + dA.toFixed(1) + ' px</b>' + (dB > dA + 0.2 ? ' (was ' + dB.toFixed(1) + ' px)' : '') + '. ' + pct(r.stable) + ' of the picture is stable.</p>';
+}
+function metricsHTML(r, sel) {
+  const res = r.consistency.rms * 255, okR = res <= 3 ? '' : res <= 6 ? 'mid' : 'bad';
+  const dA = detailPx(r, 'after'), dB = detailPx(r, 'before'), info = r.info;
+  const card = (dot, title, v, body, bar) => '<div class="met"><h3><span class="dot ' + dot + '"></span>' + title + '</h3><div class="v">' + v + '</div>' + (bar !== undefined ? '<div class="bar"><i class="' + (bar < 0.7 ? 'bad' : '') + '" style="width:' + Math.round(bar * 100) + '%"></i></div>' : '') + '<p>' + body + '</p></div>';
+  let h = '';
+  h += card(okR, 'Matches your original', res.toFixed(1) + ' grey levels',
+    'Blurring the sharpened result again with the measured blur reproduces your photo to within this much on average (out of 255). ' +
+    (okR === '' ? 'That is within normal camera noise and compression, so nothing was added that your photo doesn\'t support.' : okR === 'mid' ? 'A little above normal noise. The blur model fits most of the area but not all of it.' : 'Too high: the blur model doesn\'t fit this area. Try adjusting the blur by hand, or select a smaller area.'));
+  h += card(r.stable >= 0.85 ? '' : r.stable >= 0.7 ? 'mid' : 'bad', 'Stable under small changes', pct(r.stable),
+    'Share of pixels that barely change when the blur estimate is nudged ±15% and the noise is re-drawn. Tap "Show unreliable areas" to see the rest in coral.', r.stable);
+  let det = 'Anything smaller than this was wiped out by the blur and noise and can\'t be recovered. Before sharpening it was about ' + dB.toFixed(1) + ' px.';
+  if (r.text && r.text.chars) {
+    const hpx = r.text.HcPx, steps = hpx / Math.max(1, dA);
+    det += ' Characters are about ' + hpx.toFixed(0) + ' px tall, so each has about ' + steps.toFixed(1) + ' reliable detail steps from top to bottom. Around 7 or more reads comfortably; below 5 is very hard.';
+  }
+  if (r.mosaic) det = 'A pixelated image holds only one value per block, so nothing finer than a block (' + r.cell.toFixed(1) + ' px) exists to recover. Sharpening only cleans up the block edges. Letters can still be read by matching their block pattern.';
+  h += card(dA <= 1.6 ? '' : dA <= 3 ? 'mid' : 'bad', 'Finest reliable detail', dA.toFixed(1) + ' px', det);
+  const what = describe(Object.assign({}, info, { cell: r.cell }));
+  h += card('', 'What was measured', what.charAt(0).toUpperCase() + what.slice(1),
+    (info.auto ? 'Measured from the image itself' : 'Set by hand') + '. Noise and compression about ' + (r.noise * 255).toFixed(1) + ' grey levels. Restored at ' + r.S + '× size in ' + (r.ms / 1000).toFixed(1) + ' s, entirely on this device.');
+  return h;
+}
+}
+
+</script>
+</body>
+</html>
