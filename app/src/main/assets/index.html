@@ -118,8 +118,8 @@ select{border:1px solid var(--line);background:var(--card);border-radius:10px;pa
           <div class="fld"><label for="cset">Type</label>
             <select id="cset"><option value="alnum">Letters + numbers</option><option value="digits">Numbers only</option></select></div>
           <div class="fld" style="grid-column:1/-1"><label for="pat">Plate format</label>
-            <select id="pat"><option value="">Any letters and numbers</option><option value="9AA9AA">1AB 2CD (current Victorian)</option><option value="AAA999">ABC 123 (older Victorian)</option><option value="custom">Other pattern…</option></select>
-            <input id="patc" hidden maxlength="10" autocapitalize="characters" placeholder="9 = number, A = letter, ? = either, e.g. AA99AA" style="border:1px solid var(--line);background:var(--card);border-radius:10px;padding:10px;min-height:44px;font-size:16px"></div>
+            <select id="pat"><option value="">Any letters and numbers</option><option value="9AA 9AA">1AB 2CD (current Victorian)</option><option value="AAA 999">ABC 123 (older Victorian)</option><option value="custom">Other pattern…</option></select>
+            <input id="patc" hidden maxlength="10" autocapitalize="characters" placeholder="9 = number, A = letter, ? = either, space = gap, e.g. AA 99 AA" style="border:1px solid var(--line);background:var(--card);border-radius:10px;padding:10px;min-height:44px;font-size:16px"></div>
           <div class="fld" style="grid-column:1/-1"><label for="pol">Text colour</label>
             <select id="pol"><option value="auto">Detect automatically</option><option value="dark">Dark text on light plate</option><option value="light">Light text on dark plate</option></select></div>
         </div>
@@ -794,8 +794,18 @@ function textRegion(x, W, H) {
   var groups = [];
   runs.forEach(function (r) { var g = groups[groups.length - 1]; if (g && r[0] - g[1] <= 0.7 * bh) g[1] = r[1]; else groups.push([r[0], r[1]]); });
   var best = null, bs = -1;
-  groups.forEach(function (g) { var e = 0; for (var q = g[0]; q <= g[1]; q++) e += C[q]; if (e > bs) { bs = e; best = g; } });
+  groups.forEach(function (g) { var e = 0; for (var q = g[0]; q <= g[1]; q++) e += C[q]; g.e = e; if (e > bs) { bs = e; best = g; } });
   if (!best) return null;
+  // a plate's character groups (RZA - 446, 1AB · 2CD) sit on the same line across a separator: take them all
+  best = [best[0], best[1]];
+  for (var grow = true; grow;) {
+    grow = false;
+    groups.forEach(function (g) {
+      if (g.e < 0.25 * bs || (g[0] >= best[0] && g[1] <= best[1])) return;
+      var gapL = best[0] - g[1], gapR = g[0] - best[1];
+      if ((gapL > 0 && gapL <= 2.2 * bh) || (gapR > 0 && gapR <= 2.2 * bh)) { best[0] = Math.min(best[0], g[0]); best[1] = Math.max(best[1], g[1]); grow = true; }
+    });
+  }
   var mx = Math.round(0.45 * bh), my = Math.round(0.4 * bh); // the stroke-dense rows are the core; tops and bottoms of letters (T, Z, E bars) lie beyond
   // character height: half-maximum of the stroke-energy rows, measured within the text columns only
   var R2 = new Float64Array(H); for (Y = 0; Y < H; Y++) { var s3 = 0; for (X = best[0]; X <= best[1]; X++) s3 += E[Y * W + X]; R2[Y] = s3; }
@@ -1516,6 +1526,45 @@ function segmentWithin(Yo, Wo, Ho, rc, opt) {
   if (r.region) r.region = { x0: r.region.x0 + x0, x1: r.region.x1 + x0, y0: r.region.y0 + y0, y1: r.region.y1 + y0 };
   return r;
 }
+// Number plates put characters on an even pitch (one slot per character, narrow or wide), with at most one
+// wider gap at the separator. Fit that grid to the column ink profile: all ink covered, clean gaps between slots.
+function fitGrid(col, xa, xb, N, Hm, sepAt) {
+  var n = xb - xa + 1; if (n < 4 || N < 1) return null;
+  var P = new Float64Array(n + 1);
+  for (var i = 0; i < n; i++) { var c = 0, k = 0; for (var d = -1; d <= 1; d++) if (i + d >= 0 && i + d < n) { c += col[xa + i + d]; k++; } P[i + 1] = P[i] + c / k; }
+  var S = function (a, b) { a = clamp(Math.floor(a - xa), 0, n); b = clamp(Math.ceil(b - xa), 0, n); return b > a ? P[b] - P[a] : 0; };
+  var total = P[n], best = null;
+  var ks = sepAt === null || sepAt === undefined ? [-1] : sepAt >= 0 ? [sepAt] : [-1];
+  if (sepAt === null || sepAt === undefined) for (var kk = 0; kk < N - 1; kk++) ks.push(kk);
+  var pstep = Math.max(0.5, 0.012 * Hm);
+  for (var p = 0.42 * Hm; p <= 1.2 * Hm; p += pstep) {
+    var w = 0.62 * p;
+    for (var ki = 0; ki < ks.length; ki++) {
+      var kq = ks[ki], es = kq < 0 ? [0] : [];
+      if (kq >= 0) for (var e = 0.15 * p; e <= 1.6 * p; e += 0.08 * p) es.push(e);
+      for (var ei = 0; ei < es.length; ei++) {
+        var ex = es[ei], span = (N - 1) * p + ex;
+        if (span + w > n + 0.3 * p) continue;
+        for (var c0 = xa + w / 2 - 0.3 * p; c0 + span <= xb - w / 2 + 0.3 * p; c0 += 1) {
+          var inIn = 0, lastC = c0 + span;
+          for (var j = 0; j < N; j++) { var cj = c0 + j * p + (kq >= 0 && j > kq ? ex : 0); inIn += S(cj - w / 2, cj + w / 2); }
+          var inSpan = S(c0 - w / 2, lastC + w / 2), gaps = inSpan - inIn, outside = total - inSpan;
+          var sc = inIn - 1.5 * gaps - 2 * outside;
+          if (!best || sc > best.sc) best = { sc: sc, p: p, c0: c0, k: kq, e: ex };
+        }
+      }
+    }
+  }
+  if (!best) return null;
+  var cs = []; for (var j2 = 0; j2 < N; j2++) cs.push(best.c0 + j2 * best.p + (best.k >= 0 && j2 > best.k ? best.e : 0));
+  best.centers = cs; best.cover = total > 0 ? (best.sc + 2 * total) / (3 * total) : 0;
+  return best;
+}
+function gridBoxes(g, band) {
+  var hw = 0.39 * g.p;
+  return g.centers.map(function (c) { return { x0: Math.round(c - hw), x1: Math.round(c + hw), y0: band[0], y1: band[1], grid: true }; });
+}
+
 function readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, sigN, opts, post) {
   var segOpt = { polarity: opts.polarity }, pb = opts.plateBox, seg, segAlt = null;
   if (pb && cg.mosaic === false) {
@@ -1578,7 +1627,8 @@ function readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, sigN, opts, post) {
     pol = seg.pol; a0 = Math.max(0.05, Math.abs(seg.ink - seg.bg)); bg = seg.bg; s2 = sN * sN + Math.pow(0.06 * a0, 2);
   }
   WtA = seg.Wt / S / g;
-  var pat = String(opts.pattern || '').toUpperCase().replace(/[^9A?]/g, '');
+  var patRaw = String(opts.pattern || '').toUpperCase().replace(/[^9A? ]/g, '').replace(/ +/g, ' ').trim();
+  var pat = patRaw.replace(/ /g, ''), sepAt = patRaw.indexOf(' ') > 0 ? patRaw.indexOf(' ') - 1 : (pat.length ? -1 : null);
   var want = pat.length || (opts.count | 0), chosen = [];
   if (want > 0) {
     // the user told us how many characters there are: share them out across the blobs by width
@@ -1605,6 +1655,25 @@ function readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, sigN, opts, post) {
       for (var z = 0; z < bestO.bxs.length; z++) { var fl = classify(bestO.bxs[z]); if (fl.fit > (cg.mosaic ? 0.2 : 0.3)) chosen.push({ box: bestO.bxs[z], ll: fl }); }
     });
   }
+  // plate-style even spacing: fit a grid and keep it if the characters explain it at least as well
+  var xr = seg.region ? [seg.region.x0, seg.region.x1] : [0, Wo - 1], gridUsed = null;
+  var nBase = want > 0 ? want : chosen.length, nTry = want > 0 ? [want] : [nBase - 1, nBase, nBase + 1].filter(function (q) { return q >= 2 && q <= 10; });
+  var bestG = null;
+  nTry.forEach(function (N) {
+    var gfit = fitGrid(seg.col, xr[0], xr[1], N, seg.Hm, want > 0 ? sepAt : null);
+    if (!gfit) return;
+    var bx = gridBoxes(gfit, seg.band), lls = bx.map(function (b) { return classify(b, 0); }), mf = 0;
+    lls.forEach(function (l) { mf += Math.max(0, l.fit); }); mf /= bx.length;
+    if (!bestG || mf > bestG.mf) bestG = { mf: mf, boxes: bx, fit: gfit };
+  });
+  if (bestG) {
+    var mfB = 0; chosen.forEach(function (c) { mfB += Math.max(0, classify(c.box, 0).fit); }); mfB /= Math.max(1, chosen.length);
+    // with a known count (plate format or character count) the even spacing is trusted unless it is clearly worse
+    if (!chosen.length || (want > 0 && (chosen.length !== want || bestG.mf >= mfB - 0.15)) || (want === 0 && bestG.mf >= mfB - 0.02)) {
+      chosen = bestG.boxes.map(function (b) { return { box: b, ll: classify(b) }; });
+      gridUsed = { pitch: bestG.fit.p / S, sepAfter: bestG.fit.k, sepGap: bestG.fit.e / S };
+    }
+  }
   if (!chosen.length) return { error: 'Found shapes in the selected area, but none look like letters or numbers. Try a tighter selection around the characters.' };
   var sim = simulate({ bank: bank, glyphs: opts.glyphs, psf: psfc, sigN: sN, a0: a0, bg: bg, pol: pol, s2: s2, gap: gap,
     trials: opts.trials || (chars.length > 10 ? 180 : 100), seed: 7,
@@ -1623,7 +1692,7 @@ function readText(Yo, Wo, Ho, S, cg, pg, m, psf, K, sigN, opts, post) {
     sim.accAny = sim.acc; sim.acc = acc / pat.length; sim.confusions = sim.confusionsTyped; sim.pattern = pat;
   }
   var pAll = 1; out.forEach(function (o) { pAll *= o.top[0].p; });
-  return { chars: out, Hc: Hc, HcPx: Hc * (cg.mosaic ? cg.cell : 1), pol: pol, sim: sim, pAll: pAll, gap: gap, analysisScale: g, region: seg.region };
+  return { chars: out, Hc: Hc, HcPx: Hc * (cg.mosaic ? cg.cell : 1), pol: pol, sim: sim, pAll: pAll, gap: gap, analysisScale: g, region: seg.region, grid: gridUsed };
 }
 
 return { FLAGS: FLAGS, segmentTextIn: segmentTextIn, textRegion: textRegion, stackFrames: stackFrames, processAll: processAll, gridForBlock: gridForBlock, setW: function (v) { WPRIOR = v; }, periodScan: periodScan, periodCandidates: periodCandidates, gridFlatness: gridFlatness, sweepBlur: sweepBlur, sweepResidual: sweepResidual, toYCC: toYCC, detectMosaic: detectMosaic, buildCoarse: buildCoarse, estNoise: estNoise, estBlur: estBlur, edgeSamples: edgeSamples,
@@ -1899,8 +1968,8 @@ function manualChanged() { S.manual = true; $('blurDet').innerHTML = 'Using your
 ['iL', 'iT', 'iS', 'iB'].forEach(k => $(k).addEventListener('input', () => { showMan(); manualChanged(); }));
 $('manBtn').onclick = () => { const open = $('man').hidden; $('man').hidden = !open; $('manBtn').setAttribute('aria-expanded', String(open)); showMan(); };
 $('autoBtn').onclick = () => { S.manual = false; $('man').hidden = true; $('manBtn').setAttribute('aria-expanded', 'false'); $('blurDet').textContent = 'Measured automatically from your image when you press Sharpen.'; };
-function patVal() { const v = $('pat').value; return (v === 'custom' ? $('patc').value : v).toUpperCase().replace(/[^9A?]/g, ''); }
-function patChanged() { $('patc').hidden = $('pat').value !== 'custom'; const p = patVal(); if (p.length) $('cnt').value = String(Math.min(10, p.length)); $('cnt').disabled = p.length > 0; }
+function patVal() { const v = $('pat').value; return (v === 'custom' ? $('patc').value : v).toUpperCase().replace(/[^9A? ]/g, '').replace(/ +/g, ' ').trim(); }
+function patChanged() { $('patc').hidden = $('pat').value !== 'custom'; const p = patVal().replace(/ /g, ''); if (p.length) $('cnt').value = String(Math.min(10, p.length)); $('cnt').disabled = p.length > 0; }
 $('pat').addEventListener('change', () => { store.set('pat', $('pat').value); patChanged(); });
 $('patc').addEventListener('input', () => { store.set('patc', $('patc').value); patChanged(); });
 ['cnt', 'cset', 'pol', 'str', 'scl'].forEach(k => { const v = store.get(k, null); if (v !== null) $(k).value = v; $(k).addEventListener('change', () => store.set(k, $(k).value)); });
@@ -2280,6 +2349,7 @@ function verdictHTML(r, sel) {
     else if (n === 6) h += '<p class="note">Tip: choose the plate format (for example 1AB 2CD) to stop look-alikes such as 1/I, 8/B, 0/O and 2/Z being mixed up.</p>';
     if (!S.plateFound && S.runWhole) h += '<p class="warn">No number plate was found automatically, so the whole picture was read. Zoom in and drag a box around the plate (or tap Find plate), then sharpen again.</p>';
     if (S.plateFound) h += '<p class="note">The plate was located by the on-device AI detector (' + Math.round(S.plateFound.score * 100) + '% sure). It only finds where the plate is; the characters are read by matching their measured blur, never by AI.</p>';
+    if (t.grid) h += '<p class="note">Characters were placed on an evenly spaced grid, as on number plates (' + n + ' slots' + (t.grid.sepAfter >= 0 ? ', with the wider gap after the ' + (t.grid.sepAfter + 1) + (['st', 'nd', 'rd'][t.grid.sepAfter] || 'th') + ' character' : '') + '), so a wide letter isn\'t split in two and a narrow one isn\'t merged.</p>';
     if (t.region) h += '<p class="note">Only the characters inside the dashed outline were read.</p>';
     if (+$('cnt').value === 0 && !t.sim.pattern) h += '<p class="note">Counted ' + n + ' characters automatically. If the boxes don\'t line up with the characters, set the number of characters and sharpen again.</p>';
     return h;
