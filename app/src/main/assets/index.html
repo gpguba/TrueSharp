@@ -164,6 +164,12 @@ select{border:1px solid var(--line);background:var(--card);border-radius:10px;pa
 .ch b{display:block;font-size:clamp(26px,7vw,34px);line-height:1.05;font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
 .ch .p{font-size:14px;font-weight:700}
 .ch .alt{font-size:13px;color:var(--mut);font-family:ui-monospace,Menlo,Consolas,monospace}
+.plate .ch{flex:1 1 0;min-width:40px;max-width:84px;padding:6px 2px 4px}
+.ch.ai{border-style:dashed;border-color:#8c7bff}
+.ch.ai.diff{border-style:solid;background:rgba(140,123,255,.2)}
+.ch.ai .p{color:var(--mut);font-weight:600}
+.aih{font-size:21px;margin:8px 0 0;display:flex;align-items:center;gap:8px}
+.aih .tag{font-size:12px;font-weight:800;letter-spacing:.04em;background:#6c5ce7;color:#fff;border-radius:6px;padding:2px 6px}
 .ch.low{border-color:var(--coral)}
 .ch.low .p{color:var(--coral)}
 .ch.hi .p{color:var(--ok)}
@@ -213,6 +219,7 @@ details p,details li{max-width:72ch}
       <button class="chip" id="tLbl" aria-pressed="true">Show reading on image</button>
       <button class="chip" id="tRel" aria-pressed="false">Show unreliable areas</button>
       <button class="chip" id="tBox" aria-pressed="true">Show character boxes</button>
+      <button class="chip" id="tAI" aria-pressed="true" hidden>Show AI second opinion</button>
       <button class="chip" id="saveBtn">Save sharpened image</button>
       <button class="chip" id="shareBtn" hidden>Share</button>
     </div>
@@ -228,6 +235,7 @@ details p,details li{max-width:72ch}
         <li><b>Reading characters.</b> Each character is read by rendering every letter and number with the same measured blur, noise and pixelation, then comparing those renderings with your original pixels, not with the sharpened picture. The percentages come from that comparison.</li>
         <li><b>Accuracy self-test.</b> It then makes a few hundred random characters at the same size, blur and noise as yours, with varied fonts and alignment, and counts how many it reads correctly. That gives the per-character accuracy for your image's quality. On independent test plates the self-test was within about 5 percentage points of the real hit rate, slightly optimistic. The chance of the whole plate being right is capped by this self-test.</li>
         <li><b>Finding the plate.</b> A small on-device AI detector (YOLOv9-tiny from the MIT-licensed open-image-models project, run with onnxruntime-web) finds where the number plate is, so badges, stickers and signs aren't read. It only draws a box: it never reads or redraws the characters. If it finds nothing, the area you selected is read as is.</li>
+        <li><b>AI second opinion.</b> Separately, a trained AI plate reader (fast-plate-ocr, MIT licence) reads the plate from your original pixels, or from every video frame and averages them. It is shown next to TrueSharp's reading and never changes it. It has learned what real plates look like, so it often reads hard plates well, but it can also give a confident answer when the detail isn't there. Trust a character most where the two readings agree.</li>
         <li><b>Faces.</b> Faces are rated with the pixels-across-the-face scale from the CCTV standard IEC 62676-4: about 4 for detecting a person, 10 to observe, 20 to recognise someone you know, 40 to identify a stranger. TrueSharp counts the effective pixels after blur and noise, before and after sharpening.</li>
       </ul>
       <p class="warn">Limits: information destroyed by blur, compression or pixelation can't be recovered, by this or any honest tool. "AI enhancers" that show crisp faces or plates from unreadable images are guessing, and their output must not be used to identify anyone. Treat any reading below about 90% as a lead to check, not a fact. Characters are matched against common sans-serif fonts. Unusual plate fonts, custom plates and multi-line text lower accuracy.</p>
@@ -1502,7 +1510,8 @@ function stackFrames(frames, st, post) {
     img: { w: HW, h: HH, data: rgba },
     stats: { total: frames.length, used: used.length, rejected: rejected, U: U, quadrants: nq,
       noiseBefore: estNoise(refY, tw, th), match: used.length > 1 ? median(used.filter(function (u) { return u.k > 0; }).map(function (u) { return u.r.c; })) : 1,
-      shifts: used.map(function (u) { return [+u.r.dx.toFixed(2), +u.r.dy.toFixed(2)]; }) }
+      shifts: used.map(function (u) { return [+u.r.dx.toFixed(2), +u.r.dy.toFixed(2)]; }),
+      frameShifts: frames.map(function (f, i) { var u = used.filter(function (q) { return q.k === i; })[0]; return u ? [u.r.dx, u.r.dy] : null; }) }
   };
 }
 
@@ -2105,6 +2114,75 @@ $('findPlate').onclick = async () => {
 };
 detectorAvailable().then(ok => { $('findPlate').hidden = !ok; });
 
+// ---------------- AI second opinion: a trained plate reader ----------------
+// (fast-plate-ocr cct-xs-v2 global model, MIT.) Kept apart from TrueSharp's own reading: it reads the ORIGINAL pixels
+// (or each video frame, averaged), is shown beside the physics-based reading, and never changes it.
+const RDR = { sess: null, loading: null }, RDR_AL = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_';
+async function getReader() {
+  if (RDR.sess) return RDR.sess;
+  if (!(await detectorAvailable())) return null;
+  if (!RDR.loading) RDR.loading = (async () => {
+    try {
+      await getDetector(); if (!window.ort) return null;
+      const buf = await (await fetch('models/reader.onnx')).arrayBuffer();
+      RDR.sess = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] });
+      return RDR.sess;
+    } catch (e) { RDR.err = String(e); return null; }
+  })();
+  return RDR.loading;
+}
+// plate crop -> 128x64 RGB, bilinear like OpenCV's INTER_LINEAR (what the model was trained with)
+function plateTensor(src, b) {
+  const W = 128, H = 64, cw = b.x1 - b.x0, ch = b.y1 - b.y0, sx = cw / W, sy = ch / H, out = new Uint8Array(W * H * 3), d = src.data, sw = src.w;
+  const xi = new Int32Array(W), xf = new Float32Array(W);
+  for (let x = 0; x < W; x++) { let f = (x + 0.5) * sx - 0.5, i = Math.floor(f); f -= i; if (i < 0) { i = 0; f = 0; } if (i >= cw - 1) { i = cw - 1; f = 0; } xi[x] = i; xf[x] = f; }
+  for (let y = 0; y < H; y++) {
+    let f = (y + 0.5) * sy - 0.5, j = Math.floor(f); f -= j; if (j < 0) { j = 0; f = 0; } if (j >= ch - 1) { j = ch - 1; f = 0; }
+    const r0 = (b.y0 + j) * sw + b.x0, r1 = (b.y0 + Math.min(ch - 1, j + 1)) * sw + b.x0;
+    for (let x = 0; x < W; x++) {
+      const i = xi[x], i1 = Math.min(cw - 1, i + 1), a = xf[x], o = (y * W + x) * 3;
+      for (let c = 0; c < 3; c++) {
+        const v = (1 - f) * ((1 - a) * d[4 * (r0 + i) + c] + a * d[4 * (r0 + i1) + c]) + f * ((1 - a) * d[4 * (r1 + i) + c] + a * d[4 * (r1 + i1) + c]);
+        out[o + c] = Math.round(v);
+      }
+    }
+  }
+  return out;
+}
+function decodeAI(P) {
+  const chars = [];
+  for (let k = 0; k < 10; k++) {
+    let bi = 0, si = -1;
+    for (let j = 1; j < 37; j++) if (P[k * 37 + j] > P[k * 37 + bi]) bi = j;
+    for (let j = 0; j < 37; j++) if (j !== bi && (si < 0 || P[k * 37 + j] > P[k * 37 + si])) si = j;
+    chars.push({ ch: RDR_AL[bi], p: P[k * 37 + bi], alt: RDR_AL[si] === '_' ? null : { ch: RDR_AL[si], p: P[k * 37 + si] } });
+  }
+  while (chars.length && chars[chars.length - 1].ch === '_') chars.pop();
+  const kept = chars.filter(c => c.ch !== '_');
+  return { text: kept.map(c => c.ch).join(''), chars: kept };
+}
+// views: [{ src: {w,h,data}, box }] - one per still image, or one per video frame (then averaged)
+async function aiRead(views) {
+  const sess = await getReader(); if (!sess) return null;
+  const sum = new Float64Array(370), per = [];
+  for (const v of views) {
+    const b = { x0: Math.max(0, Math.round(v.box.x0)), y0: Math.max(0, Math.round(v.box.y0)), x1: Math.min(v.src.w, Math.round(v.box.x1)), y1: Math.min(v.src.h, Math.round(v.box.y1)) };
+    if (b.x1 - b.x0 < 8 || b.y1 - b.y0 < 4) continue;
+    const out = await sess.run({ [sess.inputNames[0]]: new ort.Tensor('uint8', plateTensor(v.src, b), [1, 64, 128, 3]) });
+    const P = (out.plate || out[sess.outputNames[0]]).data;
+    for (let i = 0; i < 370; i++) sum[i] += P[i];
+    per.push(decodeAI(P).text);
+  }
+  if (!per.length) return null;
+  for (let i = 0; i < 370; i++) sum[i] /= per.length;
+  const res = decodeAI(sum); res.frames = per.length; res.same = per.filter(t => t === res.text).length;
+  return res;
+}
+function fitsPattern(text, pat) {
+  const p = (pat || '').replace(/\s+/g, ''); if (!p) return true; if (p.length !== text.length) return false;
+  return [...p].every((c, i) => c === '?' || (c === '9' ? /[0-9]/.test(text[i]) : c === 'A' ? /[A-Z]/.test(text[i]) : c.toUpperCase() === text[i]));
+}
+
 // ---------------- video frames around the chosen one ----------------
 function seekTo(t) {
   return new Promise(res => {
@@ -2206,6 +2284,24 @@ $('go').onclick = async () => {
     if (S.plateFound && S.plateFound.box) opts.plateBox = S.plateFound.box;
     const fr = stackRun ? await grabFrames(S.vidT, sel, nStack) : null;
     const r = await processImg(img, opts, fr);
+    S.ai = null;
+    if (S.subj === 'text' && r.text && r.text.chars) {
+      if (S.plateFound && S.plateFound.box) {
+        $('stage').textContent = 'AI second opinion…';
+        try {
+          const pb = S.plateFound.box, views = [];
+          if (fr && r.stack && r.stack.frameShifts) {
+            const st = fr.stack;
+            fr.frames.forEach((f, k) => { const sh = r.stack.frameShifts[k]; if (sh) views.push({ src: f, box: { x0: st.cx + pb.x0 + sh[0], y0: st.cy + pb.y0 + sh[1], x1: st.cx + pb.x1 + sh[0], y1: st.cy + pb.y1 + sh[1] } }); });
+          } else {
+            const x0 = Math.max(0, Math.round(sel.x + pb.x0)), y0 = Math.max(0, Math.round(sel.y + pb.y0)), x1 = Math.min(S.iw, Math.round(sel.x + pb.x1)), y1 = Math.min(S.ih, Math.round(sel.y + pb.y1));
+            if (x1 - x0 >= 8 && y1 - y0 >= 4) { const id = S.src.getContext('2d', { willReadFrequently: true }).getImageData(x0, y0, x1 - x0, y1 - y0); views.push({ src: { w: id.width, h: id.height, data: id.data }, box: { x0: 0, y0: 0, x1: id.width, y1: id.height } }); }
+          }
+          S.ai = await aiRead(views);
+          if (S.ai) S.ai.video = !!fr;
+        } catch (e) { S.ai = { error: String(e) }; }
+      } else S.ai = { noPlate: true };
+    }
     render(r, crop, sel);
   } catch (e) {
     $('stage').textContent = 'Something went wrong: ' + (e && e.message ? e.message.split('\n')[0] : e);
@@ -2247,7 +2343,7 @@ function render(r, crop, sel) {
   $('imA').src = ca.toDataURL('image/png'); S.afterCanvas = ca;
   $('capA').textContent = 'Sharpened, enlarged ' + r.S + '×' + (r.mosaic ? ' (one ' + Math.round(r.cell) + ' px block = ' + r.S + ' px)' : '');
 
-  $('tBox').hidden = !(r.text && r.text.chars); $('tLbl').hidden = !(r.text && r.text.chars);
+  $('tBox').hidden = !(r.text && r.text.chars); $('tLbl').hidden = !(r.text && r.text.chars); $('tAI').hidden = !(S.ai && S.ai.text && r.text && r.text.chars);
   S.reading = r.text && r.text.chars ? { sel: S.sel, str: r.text.chars.map(c => c.top[0].ch).join(''), p: r.text.chars.reduce((m, c) => m * Math.min(c.top[0].p * (c.trust === undefined ? 1 : c.trust), r.text.sim.acc), 1) } : null;
   drawOverlay();
   $('verdict').innerHTML = verdictHTML(r, sel);
@@ -2280,7 +2376,10 @@ function drawOverlay() {
       g.strokeRect(c.box.x0 + 0.5, c.box.y0 + 0.5, c.box.x1 - c.box.x0, c.box.y1 - c.box.y0);
     });
   }
-  if (readingOn()) { drawLabels(g, r.text.chars, r.W, r.H + sh, r.text.sim.acc); drawLabels(gb, r.text.chars, r.W, r.H + sh, r.text.sim.acc); }
+  if (readingOn()) {
+    const sp = stripParts(r);
+    [g, gb].forEach(c => { drawLabels(c, r.text.chars, r.W, r.H + sp.base, r.text.sim.acc); if (sp.ai) drawAIRow(c, r, r.H + sp.base + 4); });
+  }
   draw();
 }
 // the reading, superimposed: a tag with each character's best reading next to it (above, below, or over it)
@@ -2294,7 +2393,33 @@ function labelGeom(chars, H) {
   return { fs, pad, th, top, bot, fits: top - th - 2 >= 0 || bot + th + 2 <= H };
 }
 // extra strip under the image for the labels when there's no room around the characters
-function stripH(r) { if (!r.text || !r.text.chars || !readingOn()) return 0; const lg = labelGeom(r.text.chars, r.H); return lg.fits ? 0 : lg.th + 6; }
+function aiOn() { return !!(S.ai && S.ai.text && readingOn() && $('tAI').getAttribute('aria-pressed') === 'true'); }
+function stripParts(r) {
+  if (!r.text || !r.text.chars || !readingOn()) return { base: 0, ai: 0 };
+  const lg = labelGeom(r.text.chars, r.H);
+  return { base: lg.fits ? 0 : lg.th + 6, ai: aiOn() ? Math.round(lg.th * 0.9) + 10 : 0 };
+}
+function stripH(r) { const s = stripParts(r); return s.base + s.ai; }
+// the AI's reading in its own row under the image: outlined where it agrees with TrueSharp, filled purple where it differs
+function drawAIRow(g, r, y) {
+  const chars = r.text.chars, ai = S.ai, lg = labelGeom(chars, r.H), th = Math.round(lg.th * 0.9), fs = Math.round(lg.fs * 0.85), pad = lg.pad;
+  const ts = chars.map(c => c.top[0].ch), same = ai.text.length === ts.length;
+  let xs;
+  if (same) xs = chars.map(c => (c.box.x0 + c.box.x1 + 1) / 2);
+  else { const a = Math.min(...chars.map(c => c.box.x0)), b = Math.max(...chars.map(c => c.box.x1)) + 1; xs = [...ai.text].map((_, i) => a + (i + 0.5) * (b - a) / ai.text.length); }
+  g.font = '800 ' + fs + 'px ui-monospace,"SF Mono",Menlo,Consolas,monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  const cw = Math.max(...chars.map(c => c.box.x1 - c.box.x0 + 1)) * 0.8;
+  [...ai.text].forEach((ch, i) => {
+    const agree = same && ch === ts[i], w = Math.max(g.measureText(ch).width + 2 * pad, cw), x = xs[i] - w / 2;
+    g.beginPath(); if (g.roundRect) g.roundRect(x, y, w, th, Math.min(6, th / 4)); else g.rect(x, y, w, th);
+    if (agree) { g.lineWidth = Math.max(1.5, th / 14); g.strokeStyle = '#8c7bff'; g.stroke(); g.fillStyle = '#c9c1ff'; }
+    else { g.fillStyle = '#6c5ce7'; g.fill(); g.fillStyle = '#fff'; }
+    g.fillText(ch, xs[i], y + th / 2 + 1);
+  });
+  const lx = Math.min(...xs) - cw / 2 - 4;
+  g.font = '800 ' + Math.round(fs * 0.6) + 'px system-ui,sans-serif'; g.textAlign = 'right';
+  if (lx - g.measureText('AI').width >= 0) { g.fillStyle = '#c9c1ff'; g.fillText('AI', lx, y + th / 2 + 1); }
+}
 function drawLabels(g, chars, W, H, acc) {
   const { fs, pad, th, top, bot } = labelGeom(chars, H);
   const place = top - th - 2 >= 0 ? 'above' : bot + th + 2 <= H ? 'below' : 'over';
@@ -2312,14 +2437,15 @@ function drawLabels(g, chars, W, H, acc) {
 }
 function readingOn() { const r = S.last && S.last.r; return !!(r && r.text && r.text.chars && $('tLbl').getAttribute('aria-pressed') === 'true'); }
 function toggle(id) { const b = $(id); b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true')); drawOverlay(); }
-$('tRel').onclick = () => toggle('tRel'); $('tBox').onclick = () => toggle('tBox'); $('tLbl').onclick = () => toggle('tLbl');
+$('tRel').onclick = () => toggle('tRel'); $('tBox').onclick = () => toggle('tBox'); $('tLbl').onclick = () => toggle('tLbl'); $('tAI').onclick = () => toggle('tAI');
 // Android app: native save to Pictures/TrueSharp, share sheet, and images/videos shared into the app
 const AB = window.TrueSharpAndroid || null;
 const fname = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return 'TrueSharp-' + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.png'; };
 function outCanvas() {
   if (!readingOn()) return S.afterCanvas;
   const r = S.last.r, sh = stripH(r), c = document.createElement('canvas'); c.width = r.W; c.height = r.H + sh;
-  const g = c.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height); g.drawImage(S.afterCanvas, 0, 0); drawLabels(g, r.text.chars, r.W, r.H + sh, r.text.sim.acc);
+  const g = c.getContext('2d'), sp = stripParts(r); g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height); g.drawImage(S.afterCanvas, 0, 0);
+  drawLabels(g, r.text.chars, r.W, r.H + sp.base, r.text.sim.acc); if (sp.ai) drawAIRow(g, r, r.H + sp.base + 4);
   return c;
 }
 const pngB64 = () => outCanvas().toDataURL('image/png').split(',')[1];
@@ -2386,6 +2512,7 @@ function verdictHTML(r, sel) {
     let h = '<h2>Most likely reading</h2><div class="plate" aria-label="Characters with confidence">' + chips + '</div>' +
       '<p class="lead">Chance every character is right: <b class="k">' + pct(pAll) + '</b>. At this blur and character size, the self-test read <b>' + pct(acc) + '</b> of ' + t.sim.trials + ' test characters correctly' +
       (t.sim.acc3 > acc + 0.02 ? ', and had the right one in its top three ' + pct(t.sim.acc3) + ' of the time' : '') + '.</p>';
+    h += aiHTML(t);
     if (conf) h += '<p class="note">Most often mixed up at this quality (actual → read as): ' + conf + '.</p>';
     const lowTrust = t.chars.filter(c => c.trust !== undefined && c.trust < 0.5).length;
     if (lowTrust) h += '<p class="warn">' + lowTrust + ' of the boxes don\'t match any letter or number as well as real characters do at this quality (a smudge, an unusual font, or the box is off). Their confidence has been lowered.</p>';
@@ -2394,7 +2521,7 @@ function verdictHTML(r, sel) {
     if (t.sim.pattern) h += '<p class="note">Using plate format ' + esc(t.sim.pattern) + ' (9 = number, A = letter): numbers and letters are only considered where the format allows them.</p>';
     else if (n === 6) h += '<p class="note">Tip: choose the plate format (for example 1AB 2CD) to stop look-alikes such as 1/I, 8/B, 0/O and 2/Z being mixed up.</p>';
     if (!S.plateFound && S.runWhole) h += '<p class="warn">No number plate was found automatically, so the whole picture was read. Zoom in and drag a box around the plate (or tap Find plate), then sharpen again.</p>';
-    if (S.plateFound) h += '<p class="note">The plate was located by the on-device AI detector (' + Math.round(S.plateFound.score * 100) + '% sure). It only finds where the plate is; the characters are read by matching their measured blur, never by AI.</p>';
+    if (S.plateFound) h += '<p class="note">The plate was located by the on-device AI detector (' + Math.round(S.plateFound.score * 100) + '% sure). It only finds where the plate is. TrueSharp\'s reading at the top comes from matching the measured blur, not from AI.</p>';
     if (t.grid) h += '<p class="note">Characters were placed on an evenly spaced grid, as on number plates (' + n + ' slots' + (t.grid.sepAfter >= 0 ? ', with the wider gap after the ' + (t.grid.sepAfter + 1) + (['st', 'nd', 'rd'][t.grid.sepAfter] || 'th') + ' character' : '') + '), so a wide letter isn\'t split in two and a narrow one isn\'t merged.</p>';
     if (t.region) h += '<p class="note">Only the characters inside the dashed outline were read.</p>';
     if (+$('cnt').value === 0 && !t.sim.pattern) h += '<p class="note">Counted ' + n + ' characters automatically. If the boxes don\'t line up with the characters, set the number of characters and sharpen again.</p>';
@@ -2402,6 +2529,29 @@ function verdictHTML(r, sel) {
   }
   const dA = detailPx(r, 'after'), dB = detailPx(r, 'before');
   return '<h2>Sharpened</h2><p class="lead">Finest reliable detail is now about <b class="k">' + dA.toFixed(1) + ' px</b>' + (dB > dA + 0.2 ? ' (was ' + dB.toFixed(1) + ' px)' : '') + '. ' + pct(r.stable) + ' of the picture is stable.</p>';
+}
+const ORD = n => n + (['st', 'nd', 'rd'][n - 1] || 'th');
+function aiHTML(t) {
+  const ai = S.ai; if (!ai) return '';
+  if (ai.noPlate) return '<p class="note">AI second opinion: not run, because no number plate was found to read.</p>';
+  if (ai.error || !ai.text) return '<p class="note">AI second opinion: the AI reader couldn\'t read this plate.</p>';
+  const ts = t.chars.map(c => c.top[0].ch), same = ai.text.length === ts.length;
+  const chips = ai.chars.map((c, i) => {
+    const diff = !same || c.ch !== ts[i];
+    return '<div class="ch ai' + (diff ? ' diff' : '') + '"><b>' + esc(c.ch) + '</b><span class="p">' + pct(c.p) + '</span><div class="alt">' + (c.alt && c.alt.p >= 0.03 ? esc(c.alt.ch) + ' ' + pct(c.alt.p) : '&nbsp;') + '</div></div>';
+  }).join('');
+  let sum;
+  if (!same) sum = 'The AI reads <b>' + ai.chars.length + '</b> characters (' + esc(ai.text) + ') where TrueSharp found ' + ts.length + '. Check the number of characters, and compare the two readings.';
+  else {
+    const d = ts.map((c, i) => c !== ai.text[i] ? i : -1).filter(i => i >= 0);
+    sum = !d.length ? 'Both readings agree on all ' + ts.length + ' characters: <b class="k">' + esc(ai.text) + '</b>.'
+      : 'They agree on <b>' + (ts.length - d.length) + ' of ' + ts.length + '</b> characters. Different at ' + d.map(i => 'the ' + ORD(i + 1) + ' (TrueSharp ' + esc(ts[i]) + ', AI ' + esc(ai.text[i]) + ')').join(', ') + '.';
+  }
+  let h = '<h3 class="aih"><span class="tag">AI</span>Second opinion</h3><div class="plate" aria-label="AI reading">' + chips + '</div><p class="lead">' + sum + '</p>';
+  if (ai.video && ai.frames > 1) h += '<p class="note">Read separately from each of ' + ai.frames + ' video frames and averaged. ' + ai.same + ' of the ' + ai.frames + ' frames gave ' + esc(ai.text) + ' on their own' + (ai.same >= 0.8 * ai.frames ? ', which is a good sign.' : ai.same < 0.5 * ai.frames ? ', so the AI itself is unsure.' : '.') + '</p>';
+  if (t.sim.pattern && !fitsPattern(ai.text, t.sim.pattern)) h += '<p class="warn">The AI\'s reading doesn\'t fit the plate format you chose (' + esc(t.sim.pattern) + '). If the AI is right, that format doesn\'t suit this plate: set Plate format to "Any letters and numbers" and sharpen again.</p>';
+  h += '<p class="note">From a trained AI plate reader looking at your original pixels. It has learned what real plates look like, so it often reads hard plates well, but it can give a confident answer when the detail isn\'t there: the percentages are its own confidence, not a measured accuracy. It never changes TrueSharp\'s reading. Trust a character most where the two agree.</p>';
+  return h;
 }
 function metricsHTML(r, sel) {
   const res = r.consistency.rms * 255, okR = res <= 3 ? '' : res <= 6 ? 'mid' : 'bad';
