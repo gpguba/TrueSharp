@@ -19,8 +19,13 @@ Open a photo or video (or share one to TrueSharp from the gallery or a dashcam a
 - **Video:** pick the clearest frame; TrueSharp lines up the plate or face in up to 25 nearby frames to a fraction of a pixel, drops frames that don't match, and merges the rest (on a 2× finer grid when the sub-pixel offsets allow) before sharpening.
 - **Plates:** only the characters on the plate are read (the area with dense character strokes), whatever is around it; dark-on-light or light-on-dark is judged from the plate margin. The reading is shown over the image, colour-coded by confidence, and included in saved images.
 
+## Credits
+
+- Plate locating: YOLOv9-tiny licence-plate detector from [open-image-models](https://github.com/ankandrew/open-image-models) (MIT), run on the device with [onnxruntime-web](https://github.com/microsoft/onnxruntime) (MIT). It only finds where a plate is; it never reads or redraws characters.
+
 ## Layout
 
+- `app/src/main/assets/ort/`, `models/plate512.onnx`: on-device plate detector runtime and model
 - `app/src/main/assets/index.html`: the whole app (restoration engine, character reader and UI in one self-contained page; the engine runs in a background worker)
 - `app/src/main/java/.../MainActivity.java`: WebView wrapper that serves the page from a private https origin and adds file picking, saving to Pictures, sharing, and "Share to / Open with TrueSharp"
 - `app/truesharp.keystore`: signing key, kept in the repo so each build installs over the previous one (not a secret; don't reuse it for anything else)

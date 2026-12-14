@@ -41,6 +41,10 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    androidResources {
+        noCompress 'onnx', 'wasm'
+    }
+
     lint {
         checkReleaseBuilds false
         abortOnError false

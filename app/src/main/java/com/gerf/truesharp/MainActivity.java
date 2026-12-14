@@ -268,7 +268,8 @@ public class MainActivity extends Activity {
 
     private static String mimeOf(String f) {
         if (f.endsWith(".html")) return "text/html";
-        if (f.endsWith(".js")) return "text/javascript";
+        if (f.endsWith(".js") || f.endsWith(".mjs")) return "text/javascript";
+        if (f.endsWith(".wasm")) return "application/wasm";
         if (f.endsWith(".css")) return "text/css";
         if (f.endsWith(".png")) return "image/png";
         if (f.endsWith(".svg")) return "image/svg+xml";
