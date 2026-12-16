@@ -140,7 +140,7 @@ select{border:1px solid var(--line);background:var(--card);border-radius:10px;pa
         </div>
         <div class="fld" id="stackOpt" hidden><label for="stk">Video frames to combine</label>
           <select id="stk"><option value="1">Just this frame</option><option value="5">5 frames</option><option value="9">9 frames</option><option value="15" selected>15 frames (half a second)</option><option value="25">25 frames</option></select>
-          <span class="note">Nearby frames are lined up on the plate or face and merged. That cuts noise and can recover detail finer than one pixel.</span></div>
+          <span class="note">Nearby frames are lined up and merged point by point. That cuts noise and can recover detail finer than one pixel. Anything that moved on its own between frames is kept from your chosen frame, so it isn't smeared.</span></div>
         <div class="row2">
           <div class="fld"><label for="str">Detail vs. smoothness</label>
             <select id="str"><option value="0.5">More detail</option><option value="1" selected>Balanced</option><option value="2">Smoother</option><option value="4">Much smoother</option></select></div>
@@ -248,7 +248,7 @@ details p,details li{max-width:72ch}
 // TrueSharp engine: physics-based restoration + honest accuracy estimates. No DOM.
 var TSE = (function () {
 'use strict';
-var FLAGS = { wide: true, rows: true, trim: true, region: true, frag: true };
+var FLAGS = { agreeLo: 2, agreeHi: 4, realign: 2, natQ: 0.3, wide: true, rows: true, trim: true, region: true, frag: true };
 
 // ---------- small utils ----------
 function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
@@ -476,7 +476,9 @@ function edgeSamples(Y, w, h) {
   }
   return out;
 }
-function estBlur(Y, w, h) {
+function estBlur(Y, w, h, q) {
+  // q: which edges to go by (0.5 = typical edge; lower = the sharper edges, for natural scenes where much is soft by nature)
+  q = q || 0.5;
   var s0 = edgeSamples(Y, w, h), cl = s0.filter(function (e) { return e.clean; });
   var s = cl.length >= 20 ? cl : s0;
   if (s.length < 6) return { type: 'gauss', sigma: 1.0, L: 0, theta: 0, edges: s.length, conf: 'low', clean: 0, cleanFrac: 0 };
@@ -486,12 +488,12 @@ function estBlur(Y, w, h) {
   var A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], rhs = [0, 0, 0], used = 0, angs = [];
   for (b = 0; b < NB; b++) {
     if (bins[b].length < 3) continue;
-    var phi = (b + 0.5) / NB * Math.PI, vm = median(bins[b]), wt = Math.sqrt(bins[b].length);
+    var phi = (b + 0.5) / NB * Math.PI, vm = q === 0.5 ? median(bins[b]) : pct(bins[b], q), wt = Math.sqrt(bins[b].length);
     var f = [1, Math.cos(2 * phi), Math.sin(2 * phi)];
     for (var r = 0; r < 3; r++) { rhs[r] += wt * f[r] * vm; for (var c2 = 0; c2 < 3; c2++) A[r][c2] += wt * f[r] * f[c2]; }
     used++; angs.push(phi);
   }
-  var vAll = median(s.map(function (e) { return e.v; }));
+  var vAll = q === 0.5 ? median(s.map(function (e) { return e.v; })) : pct(s.map(function (e) { return e.v; }), q);
   var res = { edges: s.length, conf: s.length > 40 ? 'good' : 'fair', clean: cl.length, cleanFrac: s0.length ? cl.length / s0.length : 0 };
   var aniso = 0, theta = 0, iso = vAll;
   if (used >= 3) {
@@ -500,7 +502,7 @@ function estBlur(Y, w, h) {
   } else if (used === 2) {
     // only two orientations (e.g. horizontal/vertical strokes): fit along them
     var b1 = -1, b2 = -1; for (b = 0; b < NB; b++) if (bins[b].length >= 3) { if (b1 < 0) b1 = b; else b2 = b; }
-    var v1 = median(bins[b1]), v2 = median(bins[b2]);
+    var v1 = q === 0.5 ? median(bins[b1]) : pct(bins[b1], q), v2 = q === 0.5 ? median(bins[b2]) : pct(bins[b2], q);
     var p1 = (b1 + 0.5) / NB * Math.PI, p2 = (b2 + 0.5) / NB * Math.PI;
     iso = (v1 + v2) / 2; aniso = Math.abs(v1 - v2) / 2; theta = v1 > v2 ? p1 : p2;
   }
@@ -1265,8 +1267,9 @@ function analyze(img, opts, post) {
   if (opts.mode !== 'blur') grid = detectMosaic(ycc.Y, w, h);
   var cg = buildCoarse(ycc, w, h, grid);
   var noise = cg.mosaic ? Math.max(0.0015, 1.3 * cg.jitter / Math.sqrt(cg.npix)) : estNoise(cg.y, cg.cw, cg.ch);
-  var edge = estBlur(cg.y, cg.cw, cg.ch), blur;
-  if (!cg.mosaic && edge.clean >= 25 && edge.cleanFrac >= 0.55) {
+  var edge = estBlur(cg.y, cg.cw, cg.ch, opts.natural ? FLAGS.natQ : 0.5), blur;
+  if (!cg.mosaic && ((opts.natural && edge.edges >= 12) || (edge.clean >= 25 && edge.cleanFrac >= 0.55))) {
+    // faces and scenes: always measure from edges (the sweep is built for text and over-reads the natural softness of a scene)
     // broad shapes with clean, isolated edges: the edge-profile measurement is the accurate one
     blur = { type: edge.type, sigma: edge.sigma, L: edge.L, theta: edge.theta, method: 'edges' };
   } else {
@@ -1384,25 +1387,27 @@ function searchInt(F, FW, FH, T, tw, th, cx, cy, px, py, R) {
   }
   return best;
 }
-function lkRefine(F, FW, FH, T, tw, th, cx, cy, dx, dy) {
-  var gx = [], gy = [], tv = [], pos = [], Hxx = 0, Hxy = 0, Hyy = 0;
-  for (var y = 1; y < th - 1; y++) for (var x = 1; x < tw - 1; x++) {
-    var i = y * tw + x, a = 0.5 * (T[i + 1] - T[i - 1]), b = 0.5 * (T[i + tw] - T[i - tw]);
-    gx.push(a); gy.push(b); tv.push(T[i]); pos.push(x, y); Hxx += a * a; Hxy += a * b; Hyy += b * b;
+function lkRefine(F, FW, FH, T, tw, th, cx, cy, dx, dy, M) {
+  // M (optional): per-pixel weight 0..1, so parts that moved on their own don't pull the alignment
+  var gx = [], gy = [], tv = [], pos = [], mw = [], Hxx = 0, Hxy = 0, Hyy = 0, sd = tw * th > 160000 ? 3 : tw * th > 40000 ? 2 : 1;   // big areas: every 2nd/3rd pixel is plenty
+  for (var y = 1; y < th - 1; y += sd) for (var x = 1; x < tw - 1; x += sd) {
+    var i = y * tw + x, m = M ? M[i] : 1; if (m <= 0.05) continue;
+    var a = 0.5 * (T[i + 1] - T[i - 1]), b = 0.5 * (T[i + tw] - T[i - tw]);
+    gx.push(a); gy.push(b); tv.push(T[i]); pos.push(x, y); mw.push(m); Hxx += m * a * a; Hxy += m * a * b; Hyy += m * b * b;
   }
-  var det = Hxx * Hyy - Hxy * Hxy; if (det < 1e-12) return null;
+  var det = Hxx * Hyy - Hxy * Hxy; if (det < 1e-12 || tv.length < 50) return null;
   var n = tv.length, fv = new Float64Array(n), ga = 1, gb = 0;
   for (var it = 0; it < 8; it++) {
-    var sf = 0, sff = 0, st = 0, stt = 0, sft = 0;
+    var sw = 0, sf = 0, sff = 0, st = 0, stt = 0, sft = 0;
     for (var k = 0; k < n; k++) {
       var X = cx + pos[2 * k] + dx, Y = cy + pos[2 * k + 1] + dy;
       if (X < 0 || Y < 0 || X > FW - 1.001 || Y > FH - 1.001) return null;
-      var v = bilin(F, FW, FH, X, Y); fv[k] = v; sf += v; sff += v * v; st += tv[k]; stt += tv[k] * tv[k]; sft += v * tv[k];
+      var v = bilin(F, FW, FH, X, Y), q = mw[k]; fv[k] = v; sw += q; sf += q * v; sff += q * v * v; st += q * tv[k]; stt += q * tv[k] * tv[k]; sft += q * v * tv[k];
     }
-    var mf = sf / n, mt = st / n, vf = sff / n - mf * mf, cft = sft / n - mf * mt;
+    var mf = sf / sw, mt = st / sw, vf = sff / sw - mf * mf, cft = sft / sw - mf * mt;
     ga = vf > 1e-12 ? cft / vf : 1; gb = mt - ga * mf;                       // T ~ ga*F + gb
     var bx = 0, by = 0;
-    for (k = 0; k < n; k++) { var e = ga * fv[k] + gb - tv[k]; bx += gx[k] * e; by += gy[k] * e; }
+    for (k = 0; k < n; k++) { var e = ga * fv[k] + gb - tv[k]; bx += mw[k] * gx[k] * e; by += mw[k] * gy[k] * e; }
     var ux = (Hyy * bx - Hxy * by) / det, uy = (Hxx * by - Hxy * bx) / det;
     dx -= ux; dy -= uy;
     if (Math.abs(ux) + Math.abs(uy) < 0.004) break;
@@ -1454,31 +1459,109 @@ function stackFrames(frames, st, post) {
     if (k > 0 && sh < 0.7) { rejected++; return; } // much blurrier than the chosen frame
     used.push({ k: k, r: r, w: clamp(sh * sh, 0.3, 1.5) * Math.max(0.2, r.c) });
   });
+  // ---- point by point: add another frame only where it agrees with the chosen one ----
+  // One shift per frame lines up the camera's movement, but people and things that move on their own don't follow it.
+  // Wherever a frame differs from the chosen one by more than noise, that frame is left out, so those parts keep the
+  // chosen frame's detail instead of a smear of several positions.
+  var refY = new Float32Array(tw * th); for (y = 0; y < th; y++) for (x = 0; x < tw; x++) refY[y * tw + x] = L[0][(cy + y) * FW + cx + x];
+  var nz = estNoise(refY, tw, th), Kc = makeKernel({ type: 'gauss', sigma: 1.0 }), Kd = makeKernel({ type: 'gauss', sigma: 2.0 });
+  var refB = new Float32Array(tw * th), NP = tw * th, aT = 0, bT = 0; conv(refY, refB, tw, th, Kc);
+  var agreeMaps = function () {
+    var samp = [];
+    used.forEach(function (u) {
+      if (u.k === 0) return;
+      var r = u.r, Ik = new Float32Array(NP), Ib = new Float32Array(NP), E = new Float32Array(NP);
+      for (var y4 = 0; y4 < th; y4++) for (var x4 = 0; x4 < tw; x4++) Ik[y4 * tw + x4] = r.ga * bilin(L[u.k], FW, FH, cx + x4 + r.dx, cy + y4 + r.dy) + r.gb;
+      conv(Ik, Ib, tw, th, Kc);
+      for (var i4 = 0; i4 < NP; i4++) { var d4 = Ib[i4] - refB[i4]; Ik[i4] = d4 * d4; }
+      conv(Ik, E, tw, th, Kd);
+      for (i4 = 0; i4 < NP; i4++) E[i4] = Math.sqrt(Math.max(0, E[i4]));
+      u.D = E;
+      for (var t4 = 0; t4 < 800; t4++) samp.push(E[(t4 * 7919 + u.k * 131) % NP]);
+    });
+    var base = clamp(median(samp) || 0, 0.4 * nz + 1 / 255, 1.2 * nz + 4 / 255); aT = FLAGS.agreeLo * base; bT = FLAGS.agreeHi * base;
+    used.forEach(function (u) {
+      if (!u.D) return;
+      var W2 = new Float32Array(NP), acc = 0;
+      for (var i5 = 0; i5 < NP; i5++) { var w5 = clamp((bT - u.D[i5]) / (bT - aT), 0, 1); W2[i5] = w5; acc += w5; }
+      u.W = W2; u.agree = acc / NP; u.D = null;
+    });
+  };
+  agreeMaps();
+  // line each frame up again using only the parts that agree (the camera's own movement), then re-check agreement
+  for (var pass2 = 0; pass2 < FLAGS.realign; pass2++) {
+    var moved = 0;
+    used.forEach(function (u) {
+      if (!u.W || u.agree < 0.25) return;
+      var lk = lkRefine(L[u.k], FW, FH, T, tw, th, cx, cy, u.r.dx, u.r.dy, u.W);
+      if (lk && Math.abs(lk.dx - u.r.dx) < 1.5 && Math.abs(lk.dy - u.r.dy) < 1.5) { moved = Math.max(moved, Math.abs(lk.dx - u.r.dx) + Math.abs(lk.dy - u.r.dy)); lk.c = u.r.c; u.r = lk; }
+    });
+    agreeMaps();
+    if (moved < 0.02) break;
+  }
+  var agreeSum = new Float32Array(NP), nOther = 0;
+  // a frame that disagrees almost everywhere adds nothing but risk
+  used = used.filter(function (u) { if (u.W && u.agree < 0.25) { rejected++; return false; } return true; });
+  used.forEach(function (u) { if (!u.W) return; nOther++; for (var i6 = 0; i6 < NP; i6++) agreeSum[i6] += u.W[i6]; });
+  var moving = 0; if (nOther) for (var i7 = 0; i7 < NP; i7++) if (agreeSum[i7] < 0.5 * nOther) moving++;
+  moving = nOther ? moving / NP : 0;
   // is there enough sub-pixel variety to resolve a 2x finer grid?
   var quad = {}; used.forEach(function (u) { var fx = ((u.r.dx % 1) + 1) % 1, fy = ((u.r.dy % 1) + 1) % 1; quad[(fx >= 0.25 && fx < 0.75 ? 1 : 0) + 2 * (fy >= 0.25 && fy < 0.75 ? 1 : 0)] = 1; });
   var nq = Object.keys(quad).length, U = used.length >= 6 && nq >= 3 && tw * th * 4 <= 160000 ? 2 : 1;
   // robust shift-and-add
   var HW = tw * U, HH = th * U, n = HW * HH, sY = new Float64Array(n), sB = new Float64Array(n), sR = new Float64Array(n), sw = new Float64Array(n);
-  var Zs = null, thr = Infinity;
-  for (var pass = 0; pass < 2; pass++) {
-    sY.fill(0); sB.fill(0); sR.fill(0); sw.fill(0);
-    var res = [];
+  var Zs = null;
+  if (U === 1) {
+    // same grid as the chosen frame: resample each frame onto it with a sharp (Catmull-Rom) interpolator and average
+    var cbF = {}, crF = {};
     used.forEach(function (u) {
-      var fr = frames[u.k], d = fr.data, r = u.r, Yk = L[u.k];
+      var d = frames[u.k].data, n2 = FW * FH, A = new Float32Array(n2), B = new Float32Array(n2);
+      for (var i = 0; i < n2; i++) { var R = d[4 * i] / 255, G = d[4 * i + 1] / 255, Bl = d[4 * i + 2] / 255, yv = 0.299 * R + 0.587 * G + 0.114 * Bl; A[i] = 0.564 * (Bl - yv); B[i] = 0.713 * (R - yv); }
+      cbF[u.k] = A; crF[u.k] = B;
+    });
+    var cr4 = function (t, o) { var t2 = t * t, t3 = t2 * t; o[0] = 0.5 * (-t3 + 2 * t2 - t); o[1] = 0.5 * (3 * t3 - 5 * t2 + 2); o[2] = 0.5 * (-3 * t3 + 4 * t2 + t); o[3] = 0.5 * (t3 - t2); };
+    var wx = new Float64Array(4), wy = new Float64Array(4), ix = new Int32Array(4), iy = new Int32Array(4);
+    used.forEach(function (u) {
+      var r = u.r, Yk = L[u.k], Ck = cbF[u.k], Rk = crF[u.k], Wl = u.W, exact = u.k === 0;
+      var bx = cx + r.dx, by = cy + r.dy, fx0 = Math.floor(bx), fy0 = Math.floor(by);
+      cr4(bx - fx0, wx); cr4(by - fy0, wy);
+      for (var yq = 0; yq < th; yq++) {
+        for (var q = 0; q < 4; q++) iy[q] = clamp(fy0 + yq - 1 + q, 0, FH - 1) * FW;
+        for (var xq = 0; xq < tw; xq++) {
+          var j = yq * tw + xq, wl = Wl ? Wl[j] : 1; if (wl <= 0) continue;
+          var w = u.w * wl, yv, cb, cr;
+          if (exact) { var i0 = (cy + yq) * FW + cx + xq; yv = Yk[i0]; cb = Ck[i0]; cr = Rk[i0]; }
+          else {
+            for (q = 0; q < 4; q++) ix[q] = clamp(fx0 + xq - 1 + q, 0, FW - 1);
+            yv = 0; cb = 0; cr = 0;
+            for (var a = 0; a < 4; a++) { var row = iy[a], wa = wy[a]; for (var b = 0; b < 4; b++) { var k2 = row + ix[b], ww2 = wa * wx[b]; yv += ww2 * Yk[k2]; cb += ww2 * Ck[k2]; cr += ww2 * Rk[k2]; } }
+            yv = r.ga * yv + r.gb;
+          }
+          sY[j] += w * yv; sB[j] += w * cb; sR[j] += w * cr; sw[j] += w;
+        }
+      }
+    });
+    Zs = new Float32Array(n);
+    for (var jz = 0; jz < n; jz++) Zs[jz] = sY[jz] / (sw[jz] || 1);
+  }
+  for (var pass = 0; pass < (U === 1 ? 0 : 1); pass++) {
+    sY.fill(0); sB.fill(0); sR.fill(0); sw.fill(0);
+    used.forEach(function (u) {
+      var fr = frames[u.k], d = fr.data, r = u.r, Yk = L[u.k], Wl = u.W;
       var u0 = Math.max(0, Math.floor(cx + r.dx - 2)), u1 = Math.min(FW - 1, Math.ceil(cx + r.dx + tw + 1));
       var v0 = Math.max(0, Math.floor(cy + r.dy - 2)), v1 = Math.min(FH - 1, Math.ceil(cy + r.dy + th + 1));
       for (var v = v0; v <= v1; v++) for (var uu = u0; uu <= u1; uu++) {
         var X = uu + 0.5 - cx - r.dx, Y = v + 0.5 - cy - r.dy;
         if (X < -0.5 || Y < -0.5 || X > tw + 0.5 || Y > th + 0.5) continue;
-        var i = v * FW + uu, val = r.ga * Yk[i] + r.gb;
-        if (Zs) { var z = bilin(Zs, HW, HH, clamp(X * U - 0.5, 0, HW - 1), clamp(Y * U - 0.5, 0, HH - 1)), e = val - z; if (pass === 1 && Math.abs(e) > thr) continue; }
+        var i = v * FW + uu, val = r.ga * Yk[i] + r.gb, wl = 1;
+        if (Wl) { wl = Wl[clamp(Math.round(Y - 0.5), 0, th - 1) * tw + clamp(Math.round(X - 0.5), 0, tw - 1)]; if (wl <= 0) continue; }
         var R8 = d[4 * i] / 255, G8 = d[4 * i + 1] / 255, B8 = d[4 * i + 2] / 255, yy0 = 0.299 * R8 + 0.587 * G8 + 0.114 * B8;
         var cb = 0.564 * (B8 - yy0), cr = 0.713 * (R8 - yy0);
         var hx = X * U - 0.5, hy = Y * U - 0.5, x0 = Math.floor(hx), y0 = Math.floor(hy), fx = hx - x0, fy = hy - y0;
         for (var q = 0; q < 4; q++) {
           var xi = x0 + (q & 1), yi = y0 + (q >> 1);
           if (xi < 0 || yi < 0 || xi >= HW || yi >= HH) continue;
-          var wq = ((q & 1) ? fx : 1 - fx) * ((q >> 1) ? fy : 1 - fy) * u.w, j = yi * HW + xi;
+          var wq = ((q & 1) ? fx : 1 - fx) * ((q >> 1) ? fy : 1 - fy) * u.w * wl, j = yi * HW + xi;
           sY[j] += wq * val; sB[j] += wq * cb; sR[j] += wq * cr; sw[j] += wq;
         }
       }
@@ -1495,20 +1578,13 @@ function stackFrames(frames, st, post) {
       conv(a1, a2, HW, HH, K1); conv(b1, b2, HW, HH, K1);
       for (j2 = 0; j2 < n; j2++) if (sw[j2] < 0.05 * wmed && b2[j2] > 0) Zs[j2] = a2[j2] / b2[j2];
     }
-    if (pass === 0) {
-      // residual spread, for rejecting outliers (wipers, reflections, a passing object) in the second pass
-      var rs = [];
-      used.forEach(function (u) { if (u.k === 0) return; var r = u.r, Yk = L[u.k]; for (var t = 0; t < 400; t++) { var X = (t * 37 % tw) + 0.5, Y = (t * 53 % th) + 0.5, iu = Math.floor(cx + r.dx + X), iv = Math.floor(cy + r.dy + Y); if (iu < 0 || iv < 0 || iu >= FW || iv >= FH) continue; rs.push(Math.abs(r.ga * Yk[iv * FW + iu] + r.gb - bilin(Zs, HW, HH, clamp(X * U - 0.5, 0, HW - 1), clamp(Y * U - 0.5, 0, HH - 1)))); } });
-      thr = Math.max(4 * 1.4826 * (median(rs) || 0.01), 8 / 255);
-    }
   }
   var Cb = new Float32Array(n), Cr = new Float32Array(n);
   for (var j3 = 0; j3 < n; j3++) { var ww = sw[j3] || 1; Cb[j3] = sB[j3] / ww; Cr[j3] = sR[j3] / ww; }
   var rgba = fromYCC(Zs, Cb, Cr, n, false);
-  var refY = new Float32Array(tw * th); for (y = 0; y < th; y++) for (x = 0; x < tw; x++) refY[y * tw + x] = L[0][(cy + y) * FW + cx + x];
   return {
     img: { w: HW, h: HH, data: rgba },
-    stats: { total: frames.length, used: used.length, rejected: rejected, U: U, quadrants: nq,
+    stats: { total: frames.length, used: used.length, rejected: rejected, U: U, quadrants: nq, moving: +moving.toFixed(3),
       noiseBefore: estNoise(refY, tw, th), match: used.length > 1 ? median(used.filter(function (u) { return u.k > 0; }).map(function (u) { return u.r.c; })) : 1,
       shifts: used.map(function (u) { return [+u.r.dx.toFixed(2), +u.r.dy.toFixed(2)]; }),
       frameShifts: frames.map(function (f, i) { var u = used.filter(function (q) { return q.k === i; })[0]; return u ? [u.r.dx, u.r.dy] : null; }) }
@@ -1518,7 +1594,7 @@ function stackFrames(frames, st, post) {
 function processAll(img, o, post) {
   var t0 = Date.now(), info = {};
   if (o.auto) {
-    var a = analyze(img, { mode: 'auto', fast: o.subject === 'text' }, post);   // for text the characters refine the blur afterwards
+    var a = analyze(img, { mode: 'auto', fast: o.subject === 'text', natural: o.subject !== 'text' }, post);   // for text the characters refine the blur afterwards
     info = { auto: true, mosaic: a.mosaic, grid: a.grid, cell: a.cell, noise: a.noise, type: a.mosaic ? 'pixel' : a.blur.type, sigma: a.blur.sigma, L: a.blur.L, theta: a.blur.theta, edges: a.blur.edge ? a.blur.edge.edges : 0 };
   } else {
     var ycc = toYCC(img.data, img.w, img.h), m = o.manual, grid = null;
@@ -2336,7 +2412,7 @@ function render(r, crop, sel) {
     sc.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.stackImg.data), r.stackImg.w, r.stackImg.h), 0, 0);
     const sb = document.createElement('canvas'); sb.width = r.W; sb.height = r.H; const sg = sb.getContext('2d'); sg.imageSmoothingQuality = 'high'; sg.drawImage(sc, 0, 0, r.W, r.H);
     $('imS').src = sb.toDataURL('image/png');
-    $('capS').textContent = 'Combined ' + r.stack.used + ' frames' + (r.stack.U > 1 ? ' on a 2× finer grid' : '') + ', before sharpening';
+    $('capS').textContent = 'Combined ' + r.stack.used + ' frames' + (r.stack.U > 1 ? ' on a 2× finer grid' : '') + (r.stack.moving >= 0.02 ? ' (moving parts kept from your frame)' : '') + ', before sharpening';
   }
   const ca = document.createElement('canvas'); ca.width = r.W; ca.height = r.H;
   ca.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.rgba), r.W, r.H), 0, 0);
@@ -2574,6 +2650,7 @@ function metricsHTML(r, sel) {
     const k = r.stack;
     h += card(k.used >= 4 ? '' : 'mid', 'Video frames combined', k.used + ' of ' + k.total,
       (k.rejected ? k.rejected + ' frame' + (k.rejected > 1 ? 's were' : ' was') + ' left out because ' + (k.rejected > 1 ? 'they' : 'it') + ' didn\'t line up closely or ' + (k.rejected > 1 ? 'were' : 'was') + ' blurrier. ' : '') +
+      (k.moving >= 0.02 ? 'In about ' + Math.max(1, Math.round(k.moving * 100)) + '% of the area something moved on its own between frames (people, hands, cars), so there only your chosen frame is used and nothing gets smeared. ' : '') +
       'Noise went from about ' + (k.noiseBefore * 255).toFixed(1) + ' to ' + (r.noise * 255).toFixed(1) + ' grey levels. ' +
       (k.U > 1 ? 'The frames were offset from each other by fractions of a pixel, so they were merged on a 2× finer grid: that is real extra detail, not interpolation.' : 'The frames weren\'t offset by enough different fractions of a pixel to add finer detail, so they were averaged to cut noise.'));
   }
