@@ -117,7 +117,7 @@ select{border:1px solid var(--line);background:var(--card);border-radius:10px;pa
             <select id="cnt"><option value="0">Count automatically</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option selected>6</option><option>7</option><option>8</option><option>9</option><option>10</option><option>11</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>18</option><option>20</option><option>25</option><option>30</option></select></div>
           <div class="fld"><label for="cset">Type</label>
             <select id="cset"><option value="alnum">Letters + numbers</option><option value="letters">Letters only</option><option value="digits">Numbers only</option></select></div>
-          <p class="note" id="wordsNote" hidden style="grid-column:1/-1;margin:0">Reads capital letters and numbers on signs, labels, shirts, vehicles and screens, with spaces between words. Select one line of text at a time. Lowercase letters aren't supported yet.</p>
+          <p class="note" id="wordsNote" hidden style="grid-column:1/-1;margin:0">Reads capital letters and numbers on signs, labels, shirts, vehicles and screens, with spaces between words. Select one line of text at a time. TrueSharp's own reading covers capitals and numbers; the AI second opinion also reads lowercase.</p>
           <div class="fld" id="patFld" style="grid-column:1/-1"><label for="pat">Plate format</label>
             <select id="pat"><option value="">Any letters and numbers</option><option value="9AA 9AA">1AB 2CD (current Victorian)</option><option value="AAA 999">ABC 123 (older Victorian)</option><option value="custom">Other pattern…</option></select>
             <input id="patc" hidden maxlength="10" autocapitalize="characters" placeholder="9 = number, A = letter, ? = either, space = gap, e.g. AA 99 AA" style="border:1px solid var(--line);background:var(--card);border-radius:10px;padding:10px;min-height:44px;font-size:16px"></div>
@@ -255,6 +255,7 @@ details p,details li{max-width:72ch}
         <li><b>Reading characters.</b> Each character is read by rendering every letter and number with the same measured blur, noise and pixelation, then comparing those renderings with your original pixels, not with the sharpened picture. The percentages come from that comparison.</li>
         <li><b>Accuracy self-test.</b> It then makes a few hundred random characters at the same size, blur and noise as yours, with varied fonts and alignment, and counts how many it reads correctly. That gives the per-character accuracy for your image's quality. On independent test plates the self-test was within about 5 percentage points of the real hit rate, slightly optimistic. The chance of the whole plate being right is capped by this self-test.</li>
         <li><b>Finding the plate.</b> A small on-device AI detector (YOLOv9-tiny from the MIT-licensed open-image-models project, run with onnxruntime-web) finds where the number plate is, so badges, stickers and signs aren't read. It only draws a box: it never reads or redraws the characters. If it finds nothing, the area you selected is read as is.</li>
+        <li><b>AI second opinion for text.</b> In Text mode, PP-OCRv6 (Baidu PaddleOCR, Apache-2.0, packaged by RapidOCR) reads the line from your original pixels, including lowercase letters and punctuation, and is shown beside TrueSharp's reading, letter by letter. It never changes TrueSharp's reading.</li>
         <li><b>AI second opinion.</b> Separately, a trained AI plate reader (fast-plate-ocr, MIT licence) reads the plate from your original pixels, or from every video frame and averages them. It is shown next to TrueSharp's reading and never changes it. It has learned what real plates look like, so it often reads hard plates well, but it can also give a confident answer when the detail isn't there. Trust a character most where the two readings agree.</li>
         <li><b>Faces.</b> Faces are rated with the pixels-across-the-face scale from the CCTV standard IEC 62676-4: about 4 for detecting a person, 10 to observe, 20 to recognise someone you know, 40 to identify a stranger. TrueSharp counts the effective pixels after blur and noise, before and after sharpening.</li>
       </ul>
@@ -2433,6 +2434,102 @@ async function aiRead(views) {
   const res = decodeAI(sum); res.frames = per.length; res.same = per.filter(t => t === res.text).length;
   return res;
 }
+// ---------------- AI second opinion for ordinary text: PP-OCRv6 small (Baidu PaddleOCR, Apache-2.0, via RapidOCR) ----------------
+const TXR = { sess: null, chars: null, loading: null, ok: null };
+async function ensureOrt() {
+  if (!window.ort) await loadScript('ort/ort.wasm.min.js');
+  ort.env.wasm.wasmPaths = new URL('ort/', location.href).href; ort.env.wasm.numThreads = 1;
+  return window.ort;
+}
+async function getTextReader() {
+  if (TXR.sess) return TXR;
+  if (TXR.ok === false) return null;
+  if (!TXR.loading) TXR.loading = (async () => {
+    try {
+      if (location.protocol === 'file:' || !(await fetch('models/textreader.onnx', { method: 'HEAD' })).ok) { TXR.ok = false; return null; }
+      await ensureOrt();
+      const [buf, chars] = await Promise.all([fetch('models/textreader.onnx').then(r => r.arrayBuffer()), fetch('models/textreader_chars.json').then(r => r.json())]);
+      TXR.sess = await ort.InferenceSession.create(buf, { executionProviders: ['wasm'] }); TXR.chars = chars; TXR.ok = true;
+      return TXR;
+    } catch (e) { TXR.ok = false; TXR.err = String(e); return null; }
+  })();
+  return TXR.loading;
+}
+// one text line -> 48 px high, at least 320 wide, as the model was trained (BGR, -1..1, OpenCV-style bilinear)
+function textTensor(src) {
+  const H = 48, ratio = src.w / src.h, W = Math.floor(H * Math.max(320 / H, ratio)), rw = Math.max(1, Math.min(W, Math.ceil(H * ratio)));
+  const out = new Float32Array(3 * H * W), d = src.data, sw = src.w, sx = src.w / rw, sy = src.h / H, P = H * W;
+  const map = (o, sc, n) => { let f = (o + 0.5) * sc - 0.5, i = Math.floor(f); f -= i; if (i < 0) { i = 0; f = 0; } if (i >= n - 1) { i = n - 1; f = 0; } return [i, f]; };
+  const xm = []; for (let x = 0; x < rw; x++) xm.push(map(x, sx, src.w));
+  for (let y = 0; y < H; y++) {
+    const [j, fy] = map(y, sy, src.h), j1 = Math.min(src.h - 1, j + 1);
+    for (let x = 0; x < rw; x++) {
+      const [i, fx] = xm[x], i1 = Math.min(src.w - 1, i + 1);
+      const a = 4 * (j * sw + i), b = 4 * (j * sw + i1), c = 4 * (j1 * sw + i), e = 4 * (j1 * sw + i1);
+      for (let k = 0; k < 3; k++) {
+        const ch = 2 - k;   // BGR
+        const v = (1 - fy) * ((1 - fx) * d[a + ch] + fx * d[b + ch]) + fy * ((1 - fx) * d[c + ch] + fx * d[e + ch]);
+        out[k * P + y * W + x] = (v / 255 - 0.5) / 0.5;
+      }
+    }
+  }
+  return { t: out, W, H };
+}
+async function aiReadText(id) {
+  const R = await getTextReader(); if (!R) return null;
+  const { t, W, H } = textTensor({ w: id.width, h: id.height, data: id.data });
+  const res = await R.sess.run({ [R.sess.inputNames[0]]: new ort.Tensor('float32', t, [1, 3, H, W]) });
+  const o = res[R.sess.outputNames[0]], T = o.dims[1], C = o.dims[2], P = o.data, chars = [];
+  let prev = -1, sp = false;
+  for (let s = 0; s < T; s++) {
+    let bi = 0, si = 1; const base = s * C;
+    for (let c = 1; c < C; c++) if (P[base + c] > P[base + bi]) bi = c;
+    for (let c = 0; c < C; c++) if (c !== bi && P[base + c] > P[base + si]) si = c;
+    if (bi !== 0 && bi !== prev) {
+      const ch = R.chars[bi];
+      if (ch === ' ') sp = chars.length > 0;
+      else { chars.push({ ch, p: P[base + bi], alt: si > 0 && R.chars[si] !== ' ' ? { ch: R.chars[si], p: P[base + si] } : null, space: sp }); sp = false; }
+    }
+    prev = bi;
+  }
+  return { words: true, chars, text: chars.map(c => (c.space ? ' ' : '') + c.ch).join('') };
+}
+// line the AI's letters and numbers up with TrueSharp's characters (edit-distance alignment, capitals ignored)
+function alignAI(ai, t) {
+  const ts = t && t.chars ? t.chars.map(c => c.top[0].ch) : [], an = [];
+  ai.chars.forEach((c, k) => { if (/[0-9A-Za-z]/.test(c.ch)) an.push(k); });
+  const A = an.map(k => ai.chars[k].ch.toUpperCase()), n = A.length, m = ts.length, D = [];
+  for (let i = 0; i <= n; i++) { D.push(new Int32Array(m + 1)); D[i][0] = i; } for (let j = 0; j <= m; j++) D[0][j] = j;
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) D[i][j] = Math.min(D[i - 1][j] + 1, D[i][j - 1] + 1, D[i - 1][j - 1] + (A[i - 1] === ts[j - 1] ? 0 : 1));
+  const rowMap = new Array(m).fill(null); let i = n, j = m, agree = 0;
+  ai.chars.forEach(c => { c.cmp = null; });
+  while (i > 0 && j > 0) {
+    if (D[i][j] === D[i - 1][j - 1] + (A[i - 1] === ts[j - 1] ? 0 : 1)) { const c = ai.chars[an[i - 1]], ok = A[i - 1] === ts[j - 1]; c.cmp = ok ? 'same' : 'diff'; c.ts = ts[j - 1]; rowMap[j - 1] = { ch: c.ch, agree: ok }; if (ok) agree++; i--; j--; }
+    else if (D[i][j] === D[i - 1][j] + 1) { ai.chars[an[i - 1]].cmp = 'extra'; i--; }
+    else j--;
+  }
+  while (i > 0) { ai.chars[an[i - 1]].cmp = 'extra'; i--; }
+  ai.rowMap = rowMap; ai.agree = agree; ai.nAN = n; ai.nTS = m; ai.lower = /[a-z]/.test(ai.text);
+  return ai;
+}
+function aiWordsHTML(t) {
+  const ai = S.ai; if (!ai) return '';
+  if (ai.error || !ai.chars || !ai.chars.length) return '<p class="note">AI second opinion: the AI text reader found no text here.</p>';
+  const chips = ai.chars.map(c => (c.space ? '<div class="sp" aria-label="space"></div>' : '') +
+    '<div class="ch ai' + (c.cmp === 'diff' || c.cmp === 'extra' ? ' diff' : '') + '"><b>' + esc(c.ch) + '</b><span class="p">' + pct(c.p) + '</span><div class="alt">' + (c.alt && c.alt.p >= 0.03 ? esc(c.alt.ch) + ' ' + pct(c.alt.p) : '&nbsp;') + '</div></div>').join('');
+  let sum;
+  if (!t || !t.chars) sum = 'TrueSharp couldn\'t read this itself, so there is nothing to compare: treat the AI\'s reading as unconfirmed.';
+  else {
+    const diffs = ai.chars.filter(c => c.cmp === 'diff').map(c => esc(c.ts) + ' / ' + esc(c.ch)), extra = ai.chars.filter(c => c.cmp === 'extra').length, missing = ai.nTS - ai.agree - diffs.length;
+    sum = 'They agree on <b>' + ai.agree + ' of ' + Math.max(ai.nAN, ai.nTS) + '</b> letters and numbers' + (ai.lower ? ' (capitals ignored)' : '') + '.' +
+      (diffs.length ? ' Different: ' + diffs.join(', ') + ' (TrueSharp / AI).' : '') + (extra ? ' The AI read ' + extra + ' more.' : '') + (missing > 0 ? ' TrueSharp read ' + missing + ' the AI didn\'t.' : '');
+  }
+  let h = '<h3 class="aih"><span class="tag">AI</span>Second opinion</h3><div class="plate" aria-label="AI reading">' + chips + '</div><p class="lead">' + sum + '</p>';
+  if (ai.lower) h += '<p class="note">The AI also reads lowercase letters and punctuation. TrueSharp\'s own reading covers capitals and numbers only, so for lowercase text rely on the AI\'s reading, checked against the sharpened image.</p>';
+  h += '<p class="note">From PP-OCRv6, a trained AI text reader (Baidu PaddleOCR, Apache-2.0), reading your original pixels. It has learned what real text looks like, so it reads blurred and unusual fonts well, but it can give a confident answer when the detail isn\'t there: the percentages are its own confidence, not a measured accuracy. It never changes TrueSharp\'s reading. Trust a character most where the two agree.</p>';
+  return h;
+}
+
 function fitsPattern(text, pat) {
   const p = (pat || '').replace(/\s+/g, ''); if (!p) return true; if (p.length !== text.length) return false;
   return [...p].every((c, i) => c === '?' || (c === '9' ? /[0-9]/.test(text[i]) : c === 'A' ? /[A-Z]/.test(text[i]) : c.toUpperCase() === text[i]));
@@ -2565,6 +2662,9 @@ $('go').onclick = async () => {
           if (S.ai) S.ai.video = !!fr;
         } catch (e) { S.ai = { error: String(e) }; }
       } else S.ai = { noPlate: true };
+    } else if (S.subj === 'words') {
+      $('stage').textContent = 'AI second opinion…';
+      try { const a = await aiReadText(crop); S.ai = a ? alignAI(a, r.text) : null; } catch (e) { S.ai = { words: true, error: String(e) }; }
     }
     render(r, crop, sel);
   } catch (e) {
@@ -2672,6 +2772,18 @@ function stripH(r) { const s = stripParts(r); return s.base + s.ai; }
 // the AI's reading in its own row under the image: outlined where it agrees with TrueSharp, filled purple where it differs
 function drawAIRow(g, r, y) {
   const chars = r.text.chars, ai = S.ai, lg = labelGeom(chars, r.H), th = Math.round(lg.th * 0.9), fs = Math.round(lg.fs * 0.85), pad = lg.pad;
+  if (ai.rowMap) {   // ordinary text: the AI's letter lined up under each of TrueSharp's characters
+    g.font = '800 ' + fs + 'px ui-monospace,"SF Mono",Menlo,Consolas,monospace'; g.textAlign = 'center'; g.textBaseline = 'middle';
+    const cw = Math.max(...chars.map(c => c.box.x1 - c.box.x0 + 1)) * 0.8;
+    chars.forEach((c, i) => {
+      const m = ai.rowMap[i], xc = (c.box.x0 + c.box.x1 + 1) / 2, ch = m ? m.ch : '·', w = Math.max(g.measureText(ch).width + 2 * pad, cw), x = xc - w / 2;
+      g.beginPath(); if (g.roundRect) g.roundRect(x, y, w, th, Math.min(6, th / 4)); else g.rect(x, y, w, th);
+      if (m && m.agree) { g.lineWidth = Math.max(1.5, th / 14); g.strokeStyle = '#8c7bff'; g.stroke(); g.fillStyle = '#c9c1ff'; }
+      else { g.fillStyle = '#6c5ce7'; g.fill(); g.fillStyle = '#fff'; }
+      g.fillText(ch, xc, y + th / 2 + 1);
+    });
+    return;
+  }
   const ts = chars.map(c => c.top[0].ch), same = ai.text.length === ts.length;
   let xs;
   if (same) xs = chars.map(c => (c.box.x0 + c.box.x1 + 1) / 2);
@@ -2773,7 +2885,7 @@ function verdictHTML(r, sel) {
       '<p class="note">Based on your selection being the face from ear to ear (' + Math.round(faceW) + ' px wide).</p>';
   }
   if (t) {
-    if (t.error || !t.chars) return '<h2>Sharpened</h2><p class="warn">' + esc(t.error || 'No characters were read.') + '</p>';
+    if (t.error || !t.chars) return '<h2>Sharpened</h2><p class="warn">' + esc(t.error || 'No characters were read.') + '</p>' + (S.ai && S.ai.words ? aiWordsHTML(null) : '');
     // a character can't be more certain than the self-test says characters at this quality are
     const n = t.chars.length, acc = t.sim.acc, capP = c => Math.min(c.top[0].p * (c.trust === undefined ? 1 : c.trust), acc);
     const pAll = t.chars.reduce((m, c) => m * capP(c), 1);
@@ -2785,7 +2897,7 @@ function verdictHTML(r, sel) {
     let h = '<h2>Most likely reading</h2><div class="plate" aria-label="Characters with confidence">' + chips + '</div>' +
       '<p class="lead">Chance every character is right: <b class="k">' + pct(pAll) + '</b>. At this blur and character size, the self-test read <b>' + pct(acc) + '</b> of ' + t.sim.trials + ' test characters correctly' +
       (t.sim.acc3 > acc + 0.02 ? ', and had the right one in its top three ' + pct(t.sim.acc3) + ' of the time' : '') + '.</p>';
-    h += aiHTML(t);
+    h += S.ai && S.ai.words ? aiWordsHTML(t) : aiHTML(t);
     if (conf) h += '<p class="note">Most often mixed up at this quality (actual → read as): ' + conf + '.</p>';
     const lowTrust = t.chars.filter(c => c.trust !== undefined && c.trust < 0.5).length;
     if (lowTrust) h += '<p class="warn">' + lowTrust + ' of the boxes don\'t match any letter or number as well as real characters do at this quality (a smudge, an unusual font, or the box is off). Their confidence has been lowered.</p>';
@@ -2794,7 +2906,7 @@ function verdictHTML(r, sel) {
     if (t.sim.pattern) h += '<p class="note">Using plate format ' + esc(t.sim.pattern) + ' (9 = number, A = letter): numbers and letters are only considered where the format allows them.</p>';
     else if (n === 6 && S.runSubj === 'text') h += '<p class="note">Tip: choose the plate format (for example 1AB 2CD) to stop look-alikes such as 1/I, 8/B, 0/O and 2/Z being mixed up.</p>';
     if (S.runSubj === 'words' && S.straightened) h += '<p class="note">The text was tilted, so it was straightened by ' + Math.abs(S.straightened).toFixed(1) + '° before reading.</p>';
-    if (S.runSubj === 'words') h += '<p class="note">Read as ordinary text: no plate is looked for and no fixed spacing is assumed' + (t.chars.some(c => c.space) ? '; wider gaps were read as spaces between words' : '') + (t.chars.some(c => c.sep === '-') ? '; hyphens were kept' : '') + '. Capital letters and numbers only.</p>';
+    if (S.runSubj === 'words') h += '<p class="note">Read as ordinary text: no plate is looked for and no fixed spacing is assumed' + (t.chars.some(c => c.space) ? '; wider gaps were read as spaces between words' : '') + (t.chars.some(c => c.sep === '-') ? '; hyphens were kept' : '') + '. TrueSharp\'s own reading covers capital letters and numbers.</p>';
     if (!S.plateFound && S.runWhole && S.runSubj === 'text') h += '<p class="warn">No number plate was found automatically, so the whole picture was read. Zoom in and drag a box around the plate (or tap Find plate), then sharpen again.</p>';
     if (S.plateFound) h += '<p class="note">The plate was located by the on-device AI detector (' + Math.round(S.plateFound.score * 100) + '% sure). It only finds where the plate is. TrueSharp\'s reading at the top comes from matching the measured blur, not from AI.</p>';
     if (t.grid) h += '<p class="note">Characters were placed on an evenly spaced grid, as on number plates (' + n + ' slots' + (t.grid.sepAfter >= 0 ? ', with the wider gap after the ' + (t.grid.sepAfter + 1) + (['st', 'nd', 'rd'][t.grid.sepAfter] || 'th') + ' character' : '') + '), so a wide letter isn\'t split in two and a narrow one isn\'t merged.</p>';

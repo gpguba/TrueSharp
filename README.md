@@ -22,6 +22,7 @@ Open a photo or video (or share one to TrueSharp from the gallery or a dashcam a
 ## Credits
 
 - Plate locating: YOLOv9-tiny licence-plate detector from [open-image-models](https://github.com/ankandrew/open-image-models) (MIT), run on the device with [onnxruntime-web](https://github.com/microsoft/onnxruntime) (MIT). It only finds where a plate is; it never reads or redraws characters.
+- AI second opinion for text: PP-OCRv6 small text recogniser from [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) (Baidu, Apache-2.0), packaged by [RapidOCR](https://github.com/RapidAI/RapidOCR) (Apache-2.0).
 - AI second opinion: cct-xs-v2 global plate reader from [fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) (MIT). It reads the original pixels and is shown beside TrueSharp's own reading; it never changes it.
 
 ## Layout

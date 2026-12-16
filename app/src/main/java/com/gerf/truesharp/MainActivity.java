@@ -271,6 +271,7 @@ public class MainActivity extends Activity {
         if (f.endsWith(".js") || f.endsWith(".mjs")) return "text/javascript";
         if (f.endsWith(".wasm")) return "application/wasm";
         if (f.endsWith(".css")) return "text/css";
+        if (f.endsWith(".json")) return "application/json";
         if (f.endsWith(".png")) return "image/png";
         if (f.endsWith(".svg")) return "image/svg+xml";
         return "application/octet-stream";
