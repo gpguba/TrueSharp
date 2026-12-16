@@ -175,6 +175,16 @@ select{border:1px solid var(--line);background:var(--card);border-radius:10px;pa
 .ch.hi .p{color:var(--ok)}
 .lead{font-size:18px;margin:0;max-width:70ch}
 .lead b.k{font-size:22px}
+.cmpbox{display:grid;gap:8px;margin:4px 0 18px}
+.cmpv{position:relative;overflow:hidden;border-radius:10px;background:#000;touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}
+.cmpi{position:absolute;left:0;top:0;transform-origin:0 0;will-change:transform}
+.cmpi img{position:absolute;left:0;top:0;display:block;max-width:none;pointer-events:none;-webkit-user-drag:none}
+.cmpline{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:#fff;box-shadow:0 0 0 1px rgba(0,0,0,.35);pointer-events:none}
+.cmpline::after{content:'\2194';position:absolute;top:50%;left:50%;width:32px;height:32px;margin:-16px 0 0 -16px;border-radius:50%;background:#fff;color:#111;font:700 18px/32px system-ui,sans-serif;text-align:center;box-shadow:0 1px 5px rgba(0,0,0,.5)}
+.ctag{position:absolute;top:8px;font:700 12px system-ui,sans-serif;padding:3px 8px;border-radius:6px;background:rgba(0,0,0,.6);color:#fff;pointer-events:none}
+.ctag.l{left:8px}.ctag.r{right:8px}
+#cmpr{width:100%;min-height:36px}
+.cmpbtns{display:flex;gap:8px;flex-wrap:wrap}
 .cmp{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 @media(min-width:800px){.cmp{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
 figure{margin:0;display:grid;gap:6px}
@@ -210,6 +220,13 @@ details p,details li{max-width:72ch}
 <section class="res" id="res" hidden>
   <div class="wrap">
     <div class="verdict" id="verdict"></div>
+    <section class="cmpbox" id="cmpBox" aria-label="Before and after comparison">
+      <div class="cmpv" id="cmpv"><div class="cmpi" id="cmpi"><img id="cA" alt="After sharpening"><img id="cB" alt="Before"></div>
+        <div class="cmpline" id="cmpline"></div><span class="ctag l">Before</span><span class="ctag r">After</span></div>
+      <input type="range" id="cmpr" min="0" max="100" value="50" aria-label="Move the divider between before and after">
+      <div class="cmpbtns"><button class="chip" id="czF" aria-pressed="true">Fit</button><button class="chip" id="cz2" aria-pressed="false">2×</button><button class="chip" id="cz4" aria-pressed="false">4×</button></div>
+      <p class="note">Drag the white line (or the slider) to wipe between before and after. Pinch, double-tap or use 2× / 4× to zoom in, and drag to move around. Small sharpening is only visible when zoomed in.</p>
+    </section>
     <div class="cmp">
       <figure><figcaption>Your image</figcaption><div class="stack"><img id="imB" alt="Original selected area"><canvas id="ovlB"></canvas></div></figure>
       <figure id="figS" hidden><figcaption id="capS">Combined frames, before sharpening</figcaption><div class="stack"><img id="imS" alt="Video frames combined"></div></figure>
@@ -248,7 +265,7 @@ details p,details li{max-width:72ch}
 // TrueSharp engine: physics-based restoration + honest accuracy estimates. No DOM.
 var TSE = (function () {
 'use strict';
-var FLAGS = { agreeLo: 2, agreeHi: 4, realign: 2, natQ: 0.3, wide: true, rows: true, trim: true, region: true, frag: true };
+var FLAGS = { midGap: 0.3, bilv: 0.17, fastK: true, agreeLo: 2, agreeHi: 4, realign: 2, natQ: 0.3, wide: true, rows: true, trim: true, region: true, frag: true };
 
 // ---------- small utils ----------
 function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
@@ -557,12 +574,37 @@ function makeKernel(psf) {
   var kept = 0;
   for (y = -r; y <= r; y++) for (x = -r; x <= r; x++) { var v = k[(y + r) * dim + x + r]; if (v > mx2 * 2e-3) { taps.push({ dx: x, dy: y, w: v }); kept += v; } }
   for (i = 0; i < taps.length; i++) taps[i].w /= kept;
-  return { r: r, taps: taps, ident: false };
+  var out = { r: r, taps: taps, ident: false };
+  if (taps.length > 49) {
+    // fast path for big kernels: a short line of taps followed by a separable Gaussian (same kernel, ~5x fewer operations)
+    var ln = {}, np2 = Math.max(2, Math.ceil(L * 2) + 1);
+    for (var p2 = 0; p2 < np2; p2++) {
+      var t2 = (p2 / (np2 - 1) - 0.5) * L, ax = t2 * cx, ay = t2 * sy, x0 = Math.floor(ax), y0 = Math.floor(ay), fx = ax - x0, fy = ay - y0;
+      var qs = [[0, 0, (1 - fx) * (1 - fy)], [1, 0, fx * (1 - fy)], [0, 1, (1 - fx) * fy], [1, 1, fx * fy]];
+      for (var qi = 0; qi < 4; qi++) { var key = (x0 + qs[qi][0]) + ',' + (y0 + qs[qi][1]); ln[key] = (ln[key] || 0) + qs[qi][2] / np2; }
+    }
+    var lt = [], lsum = 0;
+    Object.keys(ln).forEach(function (kk) { if (ln[kk] > 1e-4) { var a = kk.split(','); lt.push({ dx: +a[0], dy: +a[1], w: ln[kk] }); lsum += ln[kk]; } });
+    lt.forEach(function (t3) { t3.w /= lsum; });
+    var sc = Math.sqrt(Math.max(0.04, se * se - FLAGS.bilv)), rg2 = Math.max(1, Math.ceil(3 * sc)), g2 = new Float32Array(2 * rg2 + 1), gs2 = 0;
+    for (var gj = -rg2; gj <= rg2; gj++) { g2[gj + rg2] = Math.exp(-gj * gj / (2 * sc * sc)); gs2 += g2[gj + rg2]; }
+    for (gj = 0; gj < g2.length; gj++) g2[gj] /= gs2;
+    if (FLAGS.fastK) out.comp = { line: lt, g: g2 };
+  }
+  return out;
 }
 // out = K * inp on a w x h grid, zero outside
 var SEPBUF = null;
+var COMPBUF = null;
 function conv(inp, out, w, h, K) {
   if (K.ident) { out.set(inp); return; }
+  if (K.comp) {
+    var nn = w * h; if (!COMPBUF || COMPBUF.length < nn) COMPBUF = new Float32Array(nn);
+    var mid = nn === COMPBUF.length ? COMPBUF : COMPBUF.subarray(0, nn);
+    conv(inp, mid, w, h, { taps: K.comp.line });
+    conv(mid, out, w, h, { sep: K.comp.g });
+    return;
+  }
   if (K.sep) {
     var g = K.sep, r = (g.length - 1) >> 1, n = w * h;
     if (!SEPBUF || SEPBUF.length < n) SEPBUF = new Float32Array(n);
@@ -583,7 +625,8 @@ function conv(inp, out, w, h, K) {
   }
 }
 // adjoint uses the flipped kernel
-function flipK(K) { if (K.ident || K.sep) return K; return { r: K.r, ident: false, taps: K.taps.map(function (t) { return { dx: -t.dx, dy: -t.dy, w: t.w }; }) }; }
+function flipK(K) { if (K.ident || K.sep || K.comp) return K;   // all our kernels are point-symmetric
+  return { r: K.r, ident: false, taps: K.taps.map(function (t) { return { dx: -t.dx, dy: -t.dy, w: t.w }; }) }; }
 
 // ---------- TV-regularised reconstruction (primal-dual) ----------
 // Solves  min_x  0.5*S^2*|| D K x - y ||^2_mask + lam*S*TV(x),  0<=x<=1
@@ -1301,7 +1344,7 @@ function run(img, opts, post) {
   var m = Math.max(1, K.r);
   var pg = padGrid(cg, m);
   while (S > 1 && pg.cw * pg.ch * S * S > 360000) S--;
-  var N = pg.cw * pg.ch * S * S, costPer = N * 26 + pg.cw * pg.ch * ((K.sep ? 2 * K.sep.length : K.taps.length) * 2 + 6);
+  var N = pg.cw * pg.ch * S * S, costPer = N * 26 + pg.cw * pg.ch * ((K.sep ? 2 * K.sep.length : K.comp ? K.comp.line.length + 2 * K.comp.g.length : K.taps.length) * 2 + 6);
   var iters = Math.round(clamp(9e8 / costPer, 50, 320));
   var cvals = []; for (var ci = 0; ci < cg.y.length; ci++) if (cg.mask[ci]) cvals.push(cg.y[ci]);
   var C0 = Math.max(0.05, pct(cvals, 0.97) - pct(cvals, 0.03));
@@ -1322,12 +1365,12 @@ function run(img, opts, post) {
     if (earlyText && earlyText.psfScale) return { type: 'result', refine: earlyText.psfScale };
   }
   // stability: re-run with perturbed blur estimates and fresh noise
-  var runs = [], rr = rng(99), nRuns = opts.quick ? 2 : 3;
+  var runs = [], rr = rng(99), nRuns = opts.quick || N > 400000 ? 2 : 3;   // big areas: two checks are plenty statistically
   for (var k = 0; k < nRuns; k++) {
     var f = [0.85, 1.15, 1.0, 0.92][k % 4], fl = [0.88, 1.12, 1.0, 1.05][k % 4];
     var ps = { type: psf.type, sigma: psf.sigma * f + (psf.sigma < 0.2 && !cg.mosaic && k === 1 ? 0.25 : 0), L: psf.L * fl, theta: psf.theta + [4, -4, 0, 2][k % 4] };
     var Kp = makeKernel(ps);
-    if (Kp.r > m) Kp = { r: m, ident: false, sep: null, taps: Kp.taps.filter(function (t) { return Math.abs(t.dx) <= m && Math.abs(t.dy) <= m; }) };
+    if (Kp.r > m && !Kp.comp) Kp = { r: m, ident: false, sep: null, taps: Kp.taps.filter(function (t) { return Math.abs(t.dx) <= m && Math.abs(t.dy) <= m; }) };
     var yp = Float32Array.from(pg.y);
     for (i = 0; i < yp.length; i++) if (pg.mask[i]) yp[i] += sigN * gaussRand(rr);
     runs.push(restoreTV({ cw: pg.cw, ch: pg.ch, S: S, y: yp, mask: pg.mask, K: Kp, lam: lam, iters: Math.round(iters * 0.35), x0: x,
@@ -1662,7 +1705,7 @@ function fitGrid(col, xa, xb, N, Hm, sepAt, plate) {
           if (sepAt === null || sepAt === undefined) {
             // the usual layout has one blank space in the middle (1AB 2CD, ABC 123)
             var mid = Math.floor(N / 2) - 1;
-            sc += kq === mid ? 0.3 * A : kq >= 0 ? -0.1 * A : 0;
+            sc += kq === mid ? FLAGS.midGap * A : kq >= 0 ? -FLAGS.midGap / 3 * A : 0;
           }
           if (!best || sc > best.sc) best = { sc: sc, p: p, c0: c0, k: kq, e: ex };
         }
@@ -2190,6 +2233,69 @@ $('findPlate').onclick = async () => {
 };
 detectorAvailable().then(ok => { $('findPlate').hidden = !ok; });
 
+// ---------------- before / after wipe viewer with zoom ----------------
+const CMP = { W: 0, H: 0, s0: 1, z: 1, tx: 0, ty: 0, d: 0.5, cw: 0, ch: 0 };
+const cmpv = $('cmpv');
+function cmpLayout() {
+  if (!CMP.W) return;
+  const cw = cmpv.clientWidth || 1, maxH = Math.max(260, Math.round(window.innerHeight * 0.62));
+  CMP.s0 = Math.min(cw / CMP.W, maxH / CMP.H); CMP.cw = cw; CMP.ch = Math.round(CMP.H * CMP.s0);
+  cmpv.style.height = CMP.ch + 'px';
+  ['cA', 'cB'].forEach(id => { $(id).style.width = CMP.W + 'px'; $(id).style.height = CMP.H + 'px'; });
+  $('cmpi').style.width = CMP.W + 'px'; $('cmpi').style.height = CMP.H + 'px';
+  cmpApply();
+}
+function cmpClamp() {
+  const sc = CMP.s0 * CMP.z, wd = CMP.W * sc, hd = CMP.H * sc;
+  CMP.tx = wd <= CMP.cw ? (CMP.cw - wd) / 2 : Math.min(0, Math.max(CMP.cw - wd, CMP.tx));
+  CMP.ty = hd <= CMP.ch ? (CMP.ch - hd) / 2 : Math.min(0, Math.max(CMP.ch - hd, CMP.ty));
+}
+function cmpApply() {
+  cmpClamp();
+  const sc = CMP.s0 * CMP.z, dx = CMP.d * CMP.cw, xi = (dx - CMP.tx) / sc;
+  $('cmpi').style.transform = 'translate(' + CMP.tx + 'px,' + CMP.ty + 'px) scale(' + sc + ')';
+  $('cB').style.clipPath = 'inset(0 ' + Math.max(0, CMP.W - xi) + 'px 0 0)';
+  $('cmpline').style.left = dx + 'px';
+  $('cmpr').value = Math.round(CMP.d * 100);
+  const zs = CMP.z < 1.4 ? 'czF' : CMP.z < 3 ? 'cz2' : 'cz4';
+  ['czF', 'cz2', 'cz4'].forEach(id => $(id).setAttribute('aria-pressed', id === zs && Math.abs(CMP.z - { czF: 1, cz2: 2, cz4: 4 }[id]) < 0.05 ? 'true' : 'false'));
+}
+function cmpZoom(z, px, py) {
+  const sc0 = CMP.s0 * CMP.z, ix = (px - CMP.tx) / sc0, iy = (py - CMP.ty) / sc0;
+  CMP.z = Math.min(8, Math.max(1, z));
+  const sc = CMP.s0 * CMP.z; CMP.tx = px - ix * sc; CMP.ty = py - iy * sc; cmpApply();
+}
+function cmpSet(before, after, W, H) {
+  $('cB').src = before; $('cA').src = after; CMP.W = W; CMP.H = H; CMP.z = 1; CMP.d = 0.5;
+  requestAnimationFrame(cmpLayout);
+}
+new ResizeObserver(() => cmpLayout()).observe(cmpv);
+$('cmpr').addEventListener('input', () => { CMP.d = +$('cmpr').value / 100; cmpApply(); });
+[['czF', 1], ['cz2', 2], ['cz4', 4]].forEach(([id, z]) => $(id).onclick = () => cmpZoom(z, CMP.d * CMP.cw, CMP.ch / 2));
+{
+  const pts = new Map(); let mode = null, last = null, pinch = null, lastTap = 0;
+  const loc = e => { const r = cmpv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  cmpv.addEventListener('pointerdown', e => {
+    cmpv.setPointerCapture(e.pointerId); const p = loc(e); pts.set(e.pointerId, p);
+    if (pts.size === 2) { const [a, b] = [...pts.values()]; pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), z: CMP.z }; mode = 'pinch'; return; }
+    const now = Date.now();
+    if (now - lastTap < 300) { cmpZoom(CMP.z > 1.4 ? 1 : 3, p.x, p.y); lastTap = 0; mode = null; return; }
+    lastTap = now;
+    mode = Math.abs(p.x - CMP.d * CMP.cw) < 30 || CMP.z <= 1.01 ? 'line' : 'pan'; last = p;
+    if (mode === 'line') { CMP.d = Math.min(1, Math.max(0, p.x / CMP.cw)); cmpApply(); }
+  });
+  cmpv.addEventListener('pointermove', e => {
+    if (!pts.has(e.pointerId)) return;
+    const p = loc(e); pts.set(e.pointerId, p);
+    if (mode === 'pinch' && pts.size === 2) { const [a, b] = [...pts.values()]; cmpZoom(pinch.z * Math.hypot(a.x - b.x, a.y - b.y) / Math.max(1, pinch.d), (a.x + b.x) / 2, (a.y + b.y) / 2); return; }
+    if (mode === 'line') { CMP.d = Math.min(1, Math.max(0, p.x / CMP.cw)); cmpApply(); }
+    else if (mode === 'pan') { CMP.tx += p.x - last.x; CMP.ty += p.y - last.y; last = p; cmpApply(); }
+  });
+  const up = e => { pts.delete(e.pointerId); if (pts.size < 2 && mode === 'pinch') mode = null; if (!pts.size) mode = null; };
+  cmpv.addEventListener('pointerup', up); cmpv.addEventListener('pointercancel', up);
+  cmpv.addEventListener('wheel', e => { e.preventDefault(); const p = loc(e); cmpZoom(CMP.z * (e.deltaY < 0 ? 1.25 : 0.8), p.x, p.y); }, { passive: false });
+}
+
 // ---------------- AI second opinion: a trained plate reader ----------------
 // (fast-plate-ocr cct-xs-v2 global model, MIT.) Kept apart from TrueSharp's own reading: it reads the ORIGINAL pixels
 // (or each video frame, averaged), is shown beside the physics-based reading, and never changes it.
@@ -2417,6 +2523,11 @@ function render(r, crop, sel) {
   const ca = document.createElement('canvas'); ca.width = r.W; ca.height = r.H;
   ca.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(r.rgba), r.W, r.H), 0, 0);
   $('imA').src = ca.toDataURL('image/png'); S.afterCanvas = ca;
+  { // the wipe viewer: before (your image, or the chosen video frame) against after, same size, same spot
+    const wrap = $('res').querySelector('.wrap'), box = $('cmpBox');
+    wrap.insertBefore(box, S.runSubj === 'text' ? $('verdict').nextSibling : $('verdict'));
+    cmpSet($('imB').src, $('imA').src, r.W, r.H);
+  }
   $('capA').textContent = 'Sharpened, enlarged ' + r.S + '×' + (r.mosaic ? ' (one ' + Math.round(r.cell) + ' px block = ' + r.S + ' px)' : '');
 
   $('tBox').hidden = !(r.text && r.text.chars); $('tLbl').hidden = !(r.text && r.text.chars); $('tAI').hidden = !(S.ai && S.ai.text && r.text && r.text.chars);
@@ -2565,6 +2676,10 @@ function detailPx(r, which) { const d = r.limit[which].geo; return d * (r.mosaic
 
 function verdictHTML(r, sel) {
   const t = r.text;
+  if (S.runSubj === 'face' && sel.w * sel.h > 0.3 * S.iw * S.ih) {
+    return '<h2>Sharpened</h2><p class="lead">You sharpened most of the picture, so the change on any one face is only a pixel or two: zoom in on the before/after comparison to see it.</p>' +
+      '<p class="note">To rate a face and get it enlarged, draw a box around just the face (ear to ear) and press Sharpen again. The blur is then measured on the face itself, which is more accurate when the person was moving.</p>';
+  }
   if (S.runSubj === 'face') {
     const faceW = Math.min(sel.w, sel.h * 0.85), dA = Math.max(1, detailPx(r, 'after')), dB = Math.max(1, detailPx(r, 'before'));
     const eA = faceW / dA, eB = Math.min(eA, faceW / dB), kA = lvl(eA), kB = lvl(eB);
